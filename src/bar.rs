@@ -573,6 +573,13 @@ fn start_session(
                 return;
             }
         };
+        #[cfg(target_os = "linux")]
+        if let crate::backend::Capture::Linux(monitor) = &backend.capture
+            && let Some(desktop) = &monitor.x11
+        {
+            let context = session_opts.context.get_or_insert_with(String::new);
+            context.push_str(&desktop.layout.model_context());
+        }
         if let Err(e) = crate::native::run_controlled(
             &session_opts,
             backend,
@@ -909,10 +916,9 @@ fn spawn_driver(
                                 }
                             }
                             if let Some(p) = preview.as_ref() {
-                                let _ = p
-                                    .renderer
-                                    .status("freefall Overlay Test — click right through", Tone::Info)
-                                    .await;
+                                if !watch_outputs {
+                                    let _ = p.renderer.status("freefall Overlay Test — click right through", Tone::Info).await;
+                                }
                                 if let Err(e) = p.renderer.test_overlay(p.screen).await {
                                     emit_session(&events, &repaint, SessionEvent::Log(format!("Test overlay error: {e:#}")));
                                     drop_preview(&mut preview).await;
@@ -967,6 +973,10 @@ struct BarApp {
     events: mpsc::UnboundedReceiver<BarEvent>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
     requested_height: f32,
+    #[cfg(target_os = "linux")]
+    reply_settings_open: bool,
+    #[cfg(target_os = "linux")]
+    keep_above: Option<bool>,
 }
 
 impl BarApp {
@@ -978,6 +988,12 @@ impl BarApp {
         repaint: Arc<Mutex<Option<egui::Context>>>,
     ) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            reply_settings_open: false,
+            #[cfg(target_os = "linux")]
+            keep_above: (opts.native_x11()
+                && crate::backend::x11::supports_above().unwrap_or(false))
+            .then_some(true),
             palette: Palette::for_theme(opts.bar_theme),
             state: BarState::new(opts),
             wordmark,
@@ -1077,6 +1093,84 @@ impl BarApp {
         }
         if let Some(action) = self.state.select_display(choice) {
             self.dispatch(action);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pin_option(&mut self, ui: &mut egui::Ui) {
+        if let Some(above) = &mut self.keep_above
+            && ui
+                .checkbox(above, "Keep on top")
+                .on_hover_text("Keep the control bar above other windows")
+                .changed()
+        {
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::WindowLevel(if *above {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                }));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reply_settings(&mut self, ui: &mut egui::Ui) {
+        use crate::x11_overlay::replies::Placement;
+        let Some(settings) = self.state.base_opts.replies.clone() else {
+            return;
+        };
+        let original = settings.borrow().clone();
+        let mut prefs = original.clone();
+        let p = self.palette;
+        let layout = crate::backend::x11::Layout::resolve(
+            &self.state.outputs,
+            &self.state.base_opts.display.clone().unwrap_or_default(),
+        );
+        Frame::new().fill(p.log_bg).stroke(Stroke::new(1.,p.border)).corner_radius(10)
+            .inner_margin(Margin::symmetric(12,9)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.;
+                ui.checkbox(&mut prefs.visible, "Floating replies").on_hover_text("When hidden, replies are still available in Log");
+                ui.add_enabled_ui(prefs.visible, |ui| {
+                    ui.checkbox(&mut prefs.auto_hide, "Auto-hide").on_hover_text("Fold to the logo after reading. Hover to reveal.");
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.pin_option(ui));
+            });
+            ui.add_enabled_ui(prefs.visible, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Show on").size(12.).color(p.muted));
+                    let available = layout.as_ref().ok().map(|l| l.regions.as_slice()).unwrap_or_default();
+                    let selected = prefs.output.as_deref().filter(|name| available.iter().any(|o| o.name == *name));
+                    let label = if available.len() == 1 { &available[0].name } else {selected.unwrap_or("Follow pointer")};
+                    egui::ComboBox::from_id_salt("reply_output").width(150.).height(98.).truncate().selected_text(label).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut prefs.output,None,"Follow pointer");
+                        for output in available {
+                            ui.selectable_value(&mut prefs.output,Some(output.name.clone()),&output.name);
+                        }
+                    }).response.on_hover_text("Follow the pointer when a reply arrives, or pin replies to a shared display");
+                    ui.label(RichText::new("Position").size(12.).color(p.muted));
+                    egui::ComboBox::from_id_salt("reply_position").width(88.).selected_text(match prefs.placement {
+                        Placement::Top => "Top", Placement::Bottom => "Bottom", Placement::Custom(_,_) => "Custom"
+                    }).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut prefs.placement,Placement::Top,"Top");
+                        ui.selectable_value(&mut prefs.placement,Placement::Bottom,"Bottom");
+                    });
+                    ui.label(RichText::new("Text").size(12.).color(p.muted));
+                    egui::ComboBox::from_id_salt("reply_font").width(78.).selected_text(format!("{} px",prefs.size)).show_ui(ui, |ui| {
+                        for n in [14,17,20,23] {ui.selectable_value(&mut prefs.size,n,format!("{n} px"));}
+                    });
+                });
+            });
+            ui.label(RichText::new("Drag the logo to pin it. Click to fold or reopen. Hover to reveal the last reply.").size(12.).color(p.muted));
+        });
+        if prefs != original {
+            settings.send_replace(prefs.clone());
+            if let Err(e) = prefs.save() {
+                self.state.apply_event(SessionEvent::Log(format!(
+                    "Saving reply settings failed: {e:#}"
+                )));
+            }
         }
     }
 
@@ -1559,6 +1653,11 @@ impl eframe::App for BarApp {
         self.drain_events();
         let offline = self.state.base_opts.offline_preview;
         let ready = self.state.display_ready();
+        #[cfg(target_os = "linux")]
+        if self.keep_above == Some(true) && ctx.cumulative_frame_nr() == 1 {
+            // Some WMs ignore requests made before a client has been mapped.
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        }
 
         let now = Instant::now();
         if ctx.input(|i| i.key_pressed(Key::Escape))
@@ -1611,6 +1710,16 @@ impl eframe::App for BarApp {
                         {
                             self.dispatch(action);
                         }
+                        #[cfg(target_os = "linux")]
+                        if self.state.base_opts.replies.is_some() {
+                            let open = self.reply_settings_open;
+                            let settings = button(ui, "Replies", if open {p.accent_tint()} else {p.secondary_tint()}, Lead::Chevron {open},true,ButtonSpec::CHIP);
+                            let left = settings.rect.left();
+                            if settings.on_hover_text("Reply display, placement and text size").clicked() {
+                                self.reply_settings_open = !open;
+                            }
+                            return left;
+                        }
                         session.rect.left()
                     })
                     .inner
@@ -1618,7 +1727,11 @@ impl eframe::App for BarApp {
                 let mut drag_rect = header.response.rect;
                 drag_rect.max.x = header.inner - ui.spacing().item_spacing.x;
                 let drag_handle =
-                    ui.interact(drag_rect, ui.scope_id().with("drag_handle"), Sense::drag());
+                    ui.interact(drag_rect, ui.scope_id().with("drag_handle"), Sense::click_and_drag());
+                #[cfg(target_os = "linux")]
+                if self.keep_above.is_some() {
+                    drag_handle.context_menu(|ui| self.pin_option(ui));
+                }
                 if drag_handle.drag_started() {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
@@ -1763,6 +1876,11 @@ impl eframe::App for BarApp {
                     });
                 });
 
+                #[cfg(target_os = "linux")]
+                if self.reply_settings_open {
+                    self.reply_settings(ui);
+                }
+
                 let (line, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
                 ui.painter().rect_filled(line, 0.0, p.border);
@@ -1831,6 +1949,18 @@ impl eframe::App for BarApp {
                                         );
                                     }
                                     for entry in &self.state.logs {
+                                        if entry.kind == LogKind::Reply && self.state.base_opts.native_x11() {
+                                            Frame::new()
+                                                .fill(p.accent_bg)
+                                                .inner_margin(Margin::symmetric(10, 7))
+                                                .corner_radius(9)
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.label(RichText::new("Skydive").size(11.).strong().color(p.accent));
+                                                    ui.add(egui::Label::new(RichText::new(&entry.text).size(14.).color(p.text)).selectable(true).wrap());
+                                                });
+                                            continue;
+                                        }
                                         let color = match entry.kind {
                                             LogKind::Reply => p.accent,
                                             LogKind::User => p.text,
@@ -1846,7 +1976,9 @@ impl eframe::App for BarApp {
                         });
                 }
 
-                ui.min_rect().height()
+                // The central panel expands min_rect to the old window size.
+                // Measure the widgets so closing either drawer shrinks it again.
+                ui.next_widget_position().y - ui.max_rect().top() - ui.spacing().item_spacing.y
             })
             .inner;
 
@@ -1871,6 +2003,16 @@ fn load_wordmark(theme: BarTheme) -> Result<egui::ColorImage> {
 }
 
 pub fn run(opts: Options, runtime: Handle) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let opts = {
+        let mut opts = opts;
+        if opts.native_x11() {
+            opts.replies = Some(
+                tokio::sync::watch::channel(crate::x11_overlay::replies::Preferences::load()).0,
+            );
+        }
+        opts
+    };
     let icon = eframe::icon_data::from_png_bytes(brand::ICON)?;
     let wordmark = load_wordmark(opts.bar_theme)?;
     let trace = Trace::open(opts.trace.as_deref())?;

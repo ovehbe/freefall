@@ -205,6 +205,11 @@ impl DisplayTarget {
     about = "A Linux, Windows, and Android WebRTC client for Skydive"
 )]
 pub struct Options {
+    /// Shared by the native control bar and its current X11 renderer only.
+    #[cfg(target_os = "linux")]
+    #[arg(skip)]
+    pub(crate) replies:
+        Option<tokio::sync::watch::Sender<crate::x11_overlay::replies::Preferences>>,
     /// Check local tools, display session, and account access without starting a session.
     #[arg(long, visible_alias = "doctor")]
     pub probe: bool,
@@ -636,7 +641,7 @@ impl Options {
     }
 }
 
-fn default_config_dir() -> Option<PathBuf> {
+pub(crate) fn default_config_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         env::var_os("APPDATA")

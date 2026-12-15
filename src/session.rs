@@ -345,6 +345,12 @@ impl Session<'_> {
                             }
                         } else if kind == "computer.ink" && cmd["tool"] == "text1" {
                             let text = cmd["text"].as_str().unwrap_or_default();
+                            #[cfg(target_os = "linux")]
+                            let text = if self.opts.bar && self.opts.native_x11() {
+                                text.strip_prefix("@label ").unwrap_or(text)
+                            } else {
+                                text
+                            };
                             if self.opts.transport() == Transport::Rust {
                                 println!("[SKYDIVE TEXT] {text}");
                             }

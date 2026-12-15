@@ -50,10 +50,16 @@ pub struct Backend {
     pub step: u8,
 }
 
-async fn open_linux_overlay(monitor: &Monitor) -> Result<Option<Renderer>> {
+async fn open_linux_overlay(monitor: &Monitor, _opts: &Options) -> Result<Option<Renderer>> {
     #[cfg(target_os = "linux")]
     if let Some(desktop) = &monitor.x11 {
-        let renderer = Renderer::x11(desktop.clone())
+        let preferences = _opts.bar.then(|| {
+            _opts
+                .replies
+                .clone()
+                .unwrap_or_else(|| tokio::sync::watch::channel(Default::default()).0)
+        });
+        let renderer = Renderer::x11(desktop.clone(), preferences, _opts.mic)
             .await
             .context("X11 overlay failed")?;
         println!("[OVERLAY] X11 click-through overlay ready");
@@ -138,7 +144,7 @@ impl Backend {
                     Monitor::detect(opts.display.clone().unwrap_or_default()).await?
                 };
                 let renderer = if !opts.no_overlay {
-                    open_linux_overlay(&monitor).await?
+                    open_linux_overlay(&monitor, opts).await?
                 } else {
                     None
                 };

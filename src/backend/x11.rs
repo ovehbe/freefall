@@ -155,6 +155,26 @@ fn query(conn: &RustConnection, root: u32) -> Result<Vec<Output>> {
     canonicalize(outputs)
 }
 
+/// Advertise the option only on EWMH desktops that implement it.
+pub(crate) fn supports_above() -> Result<bool> {
+    let (conn, index) = RustConnection::connect(None)?;
+    let root = conn.setup().roots[index].root;
+    let supported = conn.intern_atom(true, b"_NET_SUPPORTED")?.reply()?.atom;
+    let above = conn
+        .intern_atom(true, b"_NET_WM_STATE_ABOVE")?
+        .reply()?
+        .atom;
+    if supported == 0 || above == 0 {
+        return Ok(false);
+    }
+    let props = conn
+        .get_property(false, root, supported, AtomEnum::ATOM, 0, 4096)?
+        .reply()?;
+    Ok(props
+        .value32()
+        .is_some_and(|mut atoms| atoms.any(|a| a == above)))
+}
+
 pub(crate) fn outputs() -> Result<Vec<Output>> {
     let (conn, screen) = RustConnection::connect(None).context("Cannot open X11 display")?;
     query(&conn, conn.setup().roots[screen].root)
@@ -231,6 +251,31 @@ impl Layout {
             bounds,
             screen,
         })
+    }
+
+    pub fn model_context(&self) -> String {
+        let mut text = String::from(
+            " Visible screen rectangles in video pixels (left,top to right,bottom inclusive):",
+        );
+        for output in &self.regions {
+            let r = output.rect;
+            // Input uses round-to-nearest before the half-open bounds check.
+            let edge = |p: i32, origin: i32, span: u32, video: u32| {
+                (((f64::from(p - origin) - 0.5) * f64::from(video) / f64::from(span)).ceil() as i32)
+                    .clamp(0, video as i32)
+            };
+            let x = |p| edge(p, self.bounds.x, self.bounds.width, self.screen.width);
+            let y = |p| edge(p, self.bounds.y, self.bounds.height, self.screen.height);
+            text.push_str(&format!(
+                " [{},{} to {},{}]",
+                x(r.x),
+                y(r.y),
+                x(r.x + r.width as i32) - 1,
+                y(r.y + r.height as i32) - 1
+            ));
+        }
+        text.push_str(". Avoid the gaps between these screens. Never click or type into the Freefall controls. Focus the requested application before typing.");
+        text
     }
 
     pub fn contains(&self, p: (i32, i32)) -> bool {
@@ -397,6 +442,11 @@ impl Desktop {
         });
         desktop.check()?;
         Ok(desktop)
+    }
+
+    pub fn pointer(&self) -> Result<(i32, i32)> {
+        let point = self.conn.query_pointer(self.root)?.reply()?;
+        Ok((point.root_x.into(), point.root_y.into()))
     }
 
     // WM_CLASS belongs to the client, not necessarily the focused child or

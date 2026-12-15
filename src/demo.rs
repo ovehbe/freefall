@@ -84,17 +84,20 @@ pub(crate) fn display_samples(layout: &crate::backend::x11::Layout) -> Vec<Value
         let (right, bottom) = layout.video_point((r.x + r.width as i32, r.y + r.height as i32));
         let (w, h) = (right - x, bottom - y);
         let color = colors[i % colors.len()];
+        // A few physical pixels of clearance keeps the whole stroke visible
+        // at an outer edge or a shared seam, independently of video scale.
+        let scale = f64::from(layout.screen.height) / f64::from(layout.bounds.height);
         let size = (w * 0.75 / (output.name.chars().count() as f64 + 1.0))
-            .min(26.0)
+            .min(22.0 * scale)
             .min(h / 5.0);
-        let margin = w.min(h) * 0.065;
+        let margin = (5.0 * scale).max(1.5).min(w.min(h) * 0.25);
         commands.push(
-            json!({"type":"annotations.rect", "color":color, "stroke_width":4,
+            json!({"type":"annotations.rect", "color":color, "stroke_width":(3.0 * scale).max(2.0),
             "from":[x+margin,y+margin], "to":[right-margin,bottom-margin]}),
         );
         commands.push(
-            json!({"type":"computer.ink","tool":"text1", "text":output.name, "color":color,
-            "size": size, "points":[[x + w * 0.12, y + h * 0.45]]}),
+            json!({"type":"annotations.label", "text":output.name, "color":color,
+            "size": size, "at":[x + w * 0.12, y + h * 0.45]}),
         );
     }
     commands

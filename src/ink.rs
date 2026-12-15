@@ -151,6 +151,15 @@ pub(crate) struct TextBlock {
 
 impl TextBlock {
     pub(crate) fn new(text: &str, size: f64, max_width: i32) -> Result<Self> {
+        Self::with_weight(text, size, max_width, Weight::BOLD)
+    }
+
+    pub(crate) fn with_weight(
+        text: &str,
+        size: f64,
+        max_width: i32,
+        weight: Weight,
+    ) -> Result<Self> {
         ensure!(
             !text.contains('\0') && text.len() <= 64 * 1024,
             "Invalid display text"
@@ -165,7 +174,7 @@ impl TextBlock {
         let mut borrowed = buffer.borrow_with(&mut engine.font_system);
         borrowed.set_wrap(Wrap::WordOrGlyph);
         borrowed.set_size(Some(max_width.max(1) as f32), None);
-        let attrs = Attrs::new().family(Family::SansSerif).weight(Weight::BOLD);
+        let attrs = Attrs::new().family(Family::SansSerif).weight(weight);
         borrowed.set_text(text, &attrs, Shaping::Advanced, None);
         borrowed.shape_until_scroll(false);
 
@@ -267,7 +276,7 @@ fn points(values: &Value, mut last: Option<Point>) -> Result<Vec<Point>> {
         .collect()
 }
 
-fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+pub(crate) fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     let r = r.max(0.0).min(w / 2.0).min(h / 2.0);
     let k = 0.552_284_8 * r;
     let mut pb = PathBuilder::new();
@@ -442,7 +451,7 @@ impl Ink {
         Ok(())
     }
 
-    fn draw_ink(&mut self, cmd: &Value, tool: &str) -> Result<()> {
+    fn ink_path(&self, cmd: &Value, tool: &str) -> Result<(f64, Vec<Point>)> {
         ensure!(
             matches!(
                 tool,
@@ -458,6 +467,69 @@ impl Ink {
             "Invalid ink size"
         );
         let path = points(&cmd["points"], self.positions.get(tool).copied())?;
+        Ok((size, path))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn caption<'a>(
+        &mut self,
+        cmd: &'a Value,
+        layout: &crate::backend::x11::Layout,
+    ) -> Result<Option<&'a str>> {
+        let raw = cmd["text"].as_str().context("Missing ink text")?;
+        let text = raw.strip_prefix("@label ").unwrap_or(raw);
+        ensure!(
+            !text.trim().is_empty() && !text.contains('\0') && text.len() <= 65536,
+            "Invalid ink text"
+        );
+        // A text reply has no spatial requirement. Missing, relative without an
+        // origin, or off-screen label positions can still yield readable text.
+        let Ok((_, path)) = self.ink_path(cmd, "text1") else {
+            return Ok(Some(text));
+        };
+        let (x, y) = path[0];
+        self.positions.insert("text1".into(), *path.last().unwrap());
+        if raw == text || x < 0. || y < 0. {
+            return Ok(Some(text));
+        }
+        let cursor = crate::cursor::Cursor {
+            x: x.round() as u32,
+            y: y.round() as u32,
+        };
+        let Ok(point) = layout.position(cursor) else {
+            return Ok(Some(text));
+        };
+        let Some(rect) = layout
+            .regions
+            .iter()
+            .map(|o| o.rect)
+            .find(|r| r.contains(point))
+        else {
+            return Ok(Some(text));
+        };
+        // Keep a short, intentional callout on its target output, including
+        // the background padding. Longer labels become floating captions.
+        let width = rect.width as i32;
+        let height = rect.height as i32;
+        let block = TextBlock::new(text, 17., (width - 16).min(480))?;
+        if block.line_count != 1 || block.width + 16 > width || block.height + 8 > height {
+            return Ok(Some(text));
+        }
+        let at = layout.video_point((
+            point.0.clamp(rect.x + 8, rect.x + width - block.width - 8),
+            point
+                .1
+                .clamp(rect.y + 4, rect.y + height - block.height - 4),
+        ));
+        let scale = f64::from(layout.screen.height) / f64::from(layout.bounds.height);
+        self.apply(&serde_json::json!({
+            "type":"annotations.label", "text":text, "color":cmd["color"], "size": 17.0 * scale, "at":at
+        }))?;
+        Ok(None)
+    }
+
+    fn draw_ink(&mut self, cmd: &Value, tool: &str) -> Result<()> {
+        let (size, path) = self.ink_path(cmd, tool)?;
         let color = Color::parse(cmd["color"].as_str().unwrap_or("primary"));
         if self.surface.is_none() {
             self.surface = Some(
@@ -667,14 +739,16 @@ impl Ink {
             }
             "label" | "text" | "text1" => {
                 let anchor = cmd.get("at").or_else(|| cmd.get("origin")).unwrap_or(cmd);
+                let (x, y) = point(anchor, None)?;
+                let (sx, sy) = (f64::from(transform.sx), f64::from(transform.sy));
                 draw_label(
                     pixmap,
-                    transform,
-                    self.width,
-                    self.height,
-                    point(anchor, None)?,
+                    Transform::identity(),
+                    (f64::from(self.width) * sx).round() as i32,
+                    (f64::from(self.height) * sy).round() as i32,
+                    (x * sx, y * sy),
                     label.context("Missing label")?,
-                    cmd["size"].as_f64().unwrap_or(22.0).max(1.0),
+                    cmd["size"].as_f64().unwrap_or(22.0).max(1.0) * sy,
                     color,
                 )?;
             }

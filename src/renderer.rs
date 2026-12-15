@@ -81,8 +81,15 @@ impl Renderer {
     #[cfg(target_os = "linux")]
     pub(crate) async fn x11(
         snapshot: std::sync::Arc<crate::backend::x11::Desktop>,
+        preferences: Option<tokio::sync::watch::Sender<crate::x11_overlay::replies::Preferences>>,
+        mic: bool,
     ) -> Result<Self> {
-        use crate::{ink::Ink, x11_overlay::X11Overlay};
+        use crate::{
+            ink::Ink,
+            x11_overlay::{X11Overlay, replies::Replies},
+        };
+        let runtime = Handle::current();
+        let mut replies = preferences.map(|prefs| Replies::new(prefs, mic));
         let desktop = snapshot.clone();
         let bounds = desktop.layout.bounds;
         let screen = desktop.layout.screen;
@@ -109,14 +116,66 @@ impl Renderer {
                     desktop.check()?;
                     overlay.present(pixels.data_mut())
                 };
-                while let Some(request) = requests.blocking_recv() {
+                loop {
+                    // Only poll the small handle while a reply exists. Idle renderers sleep.
+                    let request = if let Some(bubble) = replies.as_mut().filter(|b| b.active()) {
+                        if let Err(err) = bubble.tick(&desktop.layout) {
+                            eprintln!("[OVERLAY] Reply failed: {err:#}");
+                            bubble.clear();
+                        }
+                        match runtime.block_on(async {
+                            timeout(Duration::from_millis(25), requests.recv()).await
+                        }) {
+                            Ok(req) => req,
+                            Err(_) => continue,
+                        }
+                    } else {
+                        requests.blocking_recv()
+                    };
+                    let Some(request) = request else {
+                        break;
+                    };
                     match request {
                         Request::Apply(cmd, reply) => {
-                            let result = match &cmd {
-                                Value::Array(batch) => batch.iter().try_for_each(|c| ink.apply(c)),
-                                _ => ink.apply(&cmd),
-                            }
-                            .and_then(|_| redraw(&mut overlay, &ink));
+                            let result = (|| -> Result<()> {
+                                desktop.check()?;
+                                if let Value::Array(batch) = &cmd {
+                                    for sample in batch {
+                                        ink.apply(sample)?;
+                                    }
+                                    redraw(&mut overlay, &ink)?;
+                                    if let Some(bubble) = &mut replies {
+                                        bubble.show(
+                                            &desktop.layout,
+                                            desktop.pointer()?,
+                                            "Drag the logo to move this reply.",
+                                            true,
+                                        )?;
+                                    }
+                                    return Ok(());
+                                }
+                                if let Some(bubble) = &mut replies {
+                                    if cmd["type"] == "computer.ink" && cmd["tool"] == "text1" {
+                                        if let Some(text) = ink.caption(&cmd, &desktop.layout)? {
+                                            return bubble.show(
+                                                &desktop.layout,
+                                                desktop.pointer()?,
+                                                text,
+                                                false,
+                                            );
+                                        }
+                                        return redraw(&mut overlay, &ink);
+                                    }
+                                    if cmd["type"]
+                                        .as_str()
+                                        .is_some_and(|s| s.rsplit('.').next() == Some("clear"))
+                                    {
+                                        bubble.clear();
+                                    }
+                                }
+                                ink.apply(&cmd)?;
+                                redraw(&mut overlay, &ink)
+                            })();
                             let _ = reply.send(result.map(|()| 0));
                         }
                         Request::Status(text, tone, reply) => {
@@ -125,6 +184,9 @@ impl Renderer {
                         }
                         Request::Reset(reply) => {
                             ink.reset();
+                            if let Some(bubble) = &mut replies {
+                                bubble.clear();
+                            }
                             let _ = reply.send(overlay.hide());
                         }
                         Request::Frame(reply) => {
