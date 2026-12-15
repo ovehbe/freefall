@@ -78,7 +78,9 @@ if [[ ${FREEFALL_DISPLAY_TESTS:-0} == 1 ]]; then
         unset DISPLAY WAYLAND_DISPLAY SWAYSOCK HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS
         unset FREEFALL_ACCESS_TOKEN FREEFALL_ACCOUNT_ID OPENAI_API_KEY
         export XDG_SESSION_TYPE=test XDG_CURRENT_DESKTOP=test
-        cargo test --release --jobs "$jobs" --locked --offline
+        # Several offline cases create and immediately execute temporary programs.
+        # Avoid ETXTBSY from a concurrent test forking with the writer still open.
+        RUST_TEST_THREADS=1 cargo test --release --jobs "$jobs" --locked --offline
     )
     cargo clippy --release --jobs "$jobs" --locked --offline --all-targets -- -D warnings
 fi

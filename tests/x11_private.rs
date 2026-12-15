@@ -191,7 +191,45 @@ async fn exercise() -> Result<()> {
     backend.reset().await;
 
     opts.no_overlay = false;
+    opts.bar = true;
     let mut live = Backend::open(&opts).await?;
+    // Send actual text1 commands to the bar renderer. Even a reply at a bad
+    // point must result in one bounded, click-through, non-activating window.
+    conn.set_input_focus(InputFocus::PARENT, id, x11rb::CURRENT_TIME)?
+        .check()?;
+    let replies = || -> Result<Vec<Window>> {
+        let mut windows = Vec::new();
+        for window in conn.query_tree(root)?.reply()?.children {
+            if conn
+                .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 64)?
+                .reply()?
+                .value
+                == b"Freefall reply"
+                && conn.get_window_attributes(window)?.reply()?.map_state == MapState::VIEWABLE
+            {
+                windows.push(window);
+            }
+        }
+        Ok(windows)
+    };
+    for point in ["2100,900", "815,344"] {
+        live.execute(&json!({"type":"computer.ink","tool":"text1","points":[point],"size":60,"text":"This is a full reply. ".repeat(12)})).await?;
+        let captions = replies()?;
+        assert_eq!(captions.len(), 1);
+        let card = conn.get_geometry(captions[0])?.reply()?;
+        assert!(card.x >= 0 && card.y >= 0 && card.width <= 496 && card.height <= 284);
+        assert!(card.x as u16 + card.width <= 1280 && card.y as u16 + card.height <= 720);
+        let shape = x11rb::protocol::shape::get_rectangles(
+            &conn,
+            captions[0],
+            x11rb::protocol::shape::SK::INPUT,
+        )?
+        .reply()?;
+        assert!(shape.rectangles.is_empty());
+        assert_eq!(conn.get_input_focus()?.reply()?.focus, id);
+    }
+    live.execute(&json!({"type":"annotations.clear"})).await?;
+    assert!(replies()?.is_empty());
     live.execute(
         &json!({"type":"computer.ink","points":[[300,100],[600,100]],"size":12,"color":"red"}),
     )

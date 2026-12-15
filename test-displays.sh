@@ -51,6 +51,8 @@ fi
 grep -E 'ignored,|X11 demo passed\.' "$work/build.log" || true
 grep -q '^X11 demo passed\.' .deps/test-x11.log || fail 'Required X11 demo was skipped or failed.'
 for test in private_x11_capture_input_and_layout_change wide_desktop_jpeg_encodes_and_decodes_on_one_track \
+    replies_survive_missing_points_and_gaps_and_callouts_stay_on_one_screen \
+    captions_follow_one_selected_output_and_fit_including_dragged_corners \
     selected_regions_only_and_jpeg_preserves_arrangement_and_black_gaps; do
     grep -Eq "^test .*${test} \.\.\. ok$" .deps/build-x11.log || fail "Required test missing: $test"
 done
@@ -83,12 +85,13 @@ for display in primary "$other" all; do
     printf '\nOffline demo on %s\n' "$display"
     "$app" --mode linux --demo --display "$display" --no-wake-word
 done
-printf '\nChoose a display, Test overlay, click through the ink, and Clear overlay.\n'
+printf '\nChoose a display and Test overlay. Drag the Freefall logo and try the Replies menu.\n'
+printf 'Click through the ink and the reply text, then use Clear overlay.\n'
 printf 'Repeat on All displays. Close the bar to return to this terminal.\n'
 printf 'Mic, Wake and Connect are disabled in this preview. For a separate manual test, use bash test-displays.sh --live-controls.\n'
 "$app" --mode linux --bar --display all --no-wake-word --offline-preview
 "$app" --mode linux --list-displays | cmp - "$work/outputs" || fail 'The display list changed. Repeat the test.'
-read -r -p 'Correct displays and labels, successful clicks through ink, and everything cleared? [y/N] ' answer
+read -r -p 'Displays, reply bubble, click-through and clearing all worked? [y/N] ' answer
 case "$answer" in
     y|Y|yes|Yes|YES) ;;
     *) fail 'Visual checks not approved.' ;;

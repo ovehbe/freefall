@@ -265,6 +265,13 @@ fn one_ink_canvas_clips_gaps_crosses_seams_and_keeps_labels_visible() -> Result<
     for (i, region) in layout.regions.iter().enumerate() {
         assert_eq!(samples[2 * i + 1]["text"], region.name);
         let r = region.rect;
+        for x in [r.x as u32 + 5, r.x as u32 + r.width - 5] {
+            assert!(
+                image.pixel(x, r.y as u32 + r.height / 2).unwrap().alpha() > 0,
+                "Missing outline near edge of {}",
+                region.name
+            );
+        }
         let x = r.x as u32 + r.width / 8;
         let y = r.y as u32 + r.height * 45 / 100;
         assert!(
@@ -275,5 +282,51 @@ fn one_ink_canvas_clips_gaps_crosses_seams_and_keeps_labels_visible() -> Result<
     }
     ink.apply(&json!({"type":"annotations.clear"}))?;
     assert!(layout.paint(&ink)?.data().iter().all(|&n| n == 0));
+    Ok(())
+}
+
+#[test]
+fn replies_survive_missing_points_and_gaps_and_callouts_stay_on_one_screen() -> Result<()> {
+    let layout = Layout::resolve(&fixture(), &DisplayTarget::All)?;
+    let mut ink = Ink::new(layout.screen.width, layout.screen.height);
+    let gap = video(&layout, 4000, 1500);
+    for points in [
+        json!([[gap.x, gap.y]]),
+        json!([]),
+        json!([[2000, 2000]]),
+        json!(["bad"]),
+    ] {
+        let answer =
+            json!({"type":"computer.ink","tool":"text1","text":"Here I am","points":points});
+        assert_eq!(ink.caption(&answer, &layout)?, Some("Here I am"));
+        let label =
+            json!({"type":"computer.ink","tool":"text1","text":"@label Here","points":points});
+        assert_eq!(ink.caption(&label, &layout)?, Some("Here"));
+    }
+    assert!(layout.paint(&ink)?.data().iter().all(|&b| b == 0));
+    let edge = video(&layout, 2356, 1760);
+    let label = json!({"type":"computer.ink","tool":"text1","text":"@label Settings","points":[[edge.x,edge.y]]});
+    assert_eq!(ink.caption(&label, &layout)?, None);
+    let image = layout.paint(&ink)?;
+    let small = fixture()
+        .into_iter()
+        .find(|o| o.name == "DisplayPort-2")
+        .unwrap()
+        .rect;
+    let mut pixels = 0;
+    for (i, p) in image.pixels().iter().enumerate() {
+        if p.alpha() > 0 {
+            let pos = (
+                i as i32 % image.width() as i32,
+                i as i32 / image.width() as i32,
+            );
+            assert!(small.contains(pos), "Caption spilled to {pos:?}");
+            pixels += 1;
+        }
+    }
+    assert!(pixels > 100);
+    let context = layout.model_context();
+    assert_eq!(context.matches('[').count(), 4);
+    assert!(!context.contains("DisplayPort"));
     Ok(())
 }
