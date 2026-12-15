@@ -72,7 +72,8 @@ nix run . -- --mode linux --bar
 freefall.exe --mode windows --bar
 ```
 
-- **Test overlay** works offline before connecting. On X11 it labels each selected display. `--mode linux --list-displays` lists connector names, pixel sizes and positions. `--display all`, `--display primary` or `--display DisplayPort-0` overrides a saved target for this launch.
+- **Replies** on native X11 controls a floating, wrapped caption. Drag the Freefall logo to pin it, click it to fold the text, or hover to read it again. Right-click the title bar for **Keep on top** when your window manager supports it.
+- **Test overlay** works offline before connecting. On X11 it labels each selected display and previews the caption. `--mode linux --list-displays` lists connector names, pixel sizes and positions. `--display all`, `--display primary` or `--display DisplayPort-0` overrides a saved target for this launch.
 - **Connect** starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
 - **Wake** toggles offline hands-free voice triggering on or off (off by default): say **“hey freefall”** to start a voice session and **“stop freefall”** to immediately stop it locally, release held input, and clear the overlay.
 - Pressing `Esc` twice while the bar is focused immediately stops the session, releases any held input, and clears the overlay.
