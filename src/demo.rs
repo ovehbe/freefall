@@ -73,6 +73,36 @@ pub fn sample_overlay_commands(screen: Screen) -> Vec<Value> {
     ]
 }
 
+/// Labels and outlines share the same transform as real annotations.
+#[cfg(target_os = "linux")]
+pub(crate) fn display_samples(layout: &crate::backend::x11::Layout) -> Vec<Value> {
+    let colors = ["cyan", "orange", "green", "pink", "yellow", "purple"];
+    let mut commands = Vec::new();
+    for (i, output) in layout.regions.iter().enumerate() {
+        let r = output.rect;
+        let (x, y) = layout.video_point((r.x, r.y));
+        let (right, bottom) = layout.video_point((r.x + r.width as i32, r.y + r.height as i32));
+        let (w, h) = (right - x, bottom - y);
+        let color = colors[i % colors.len()];
+        // A few physical pixels of clearance keeps the whole stroke visible
+        // at an outer edge or a shared seam, independently of video scale.
+        let scale = f64::from(layout.screen.height) / f64::from(layout.bounds.height);
+        let size = (w * 0.75 / (output.name.chars().count() as f64 + 1.0))
+            .min(22.0 * scale)
+            .min(h / 5.0);
+        let margin = (5.0 * scale).max(1.5).min(w.min(h) * 0.25);
+        commands.push(
+            json!({"type":"annotations.rect", "color":color, "stroke_width":(3.0 * scale).max(2.0),
+            "from":[x+margin,y+margin], "to":[right-margin,bottom-margin]}),
+        );
+        commands.push(
+            json!({"type":"annotations.label", "text":output.name, "color":color,
+            "size": size, "at":[x + w * 0.12, y + h * 0.45]}),
+        );
+    }
+    commands
+}
+
 /// Build the scripted ~9s demo command sequence scaled to `screen`.
 pub fn script(screen: Screen) -> Vec<DemoStep> {
     let cx = screen.width as i32 / 2;
@@ -277,6 +307,11 @@ pub async fn run(opts: &Options) -> Result<()> {
 
     let steps = script(screen);
     let playback = async {
+        if opts.display.is_some() && desktop_overlay {
+            renderer.test_overlay(screen).await?;
+            sleep(Duration::from_secs(3)).await;
+            return Ok(());
+        }
         for (idx, step) in steps.iter().enumerate() {
             println!("[DEMO] Step {}/{}: {}", idx + 1, steps.len(), step.title);
             if let Some((banner, tone)) = step.status {

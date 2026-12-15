@@ -15,12 +15,11 @@ use tokio::{
 
 use crate::{
     backend::{Backend, Capture},
-    demo,
     ink::Tone,
     options::{Options, Transport},
     protocol::{self, Screen, Trace},
     readback::Readback,
-    renderer::Renderer,
+    renderer::{Renderer, StatusKind},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,27 +275,19 @@ impl Session<'_> {
                         tone: Tone::Info,
                     });
                 }
-                "computer.safety.started" => {
-                    backend.status("Safety check…", Tone::Warning).await;
-                    self.notify(SessionEvent::Status {
-                        text: "Safety check…".into(),
-                        tone: Tone::Warning,
-                    });
-                }
-                "computer.safety.finished" if event["outcome"] == "blocked" => {
-                    let why = event["explanation"].as_str().unwrap_or("Action blocked");
-                    let text = format!("Blocked: {why}");
-                    backend.status(&text, Tone::Error).await;
+                "computer.safety.started" | "computer.safety.finished" => {
+                    let (kind, text) = if event["type"] == "computer.safety.started" {
+                        (StatusKind::SafetyCheck, "Safety check…".to_owned())
+                    } else if event["outcome"] == "blocked" {
+                        let why = event["explanation"].as_str().unwrap_or("Action blocked");
+                        (StatusKind::SafetyBlocked, format!("Blocked: {why}"))
+                    } else {
+                        (StatusKind::SafetyFinished, String::new())
+                    };
+                    backend.display_status(&text, kind).await;
                     self.notify(SessionEvent::Status {
                         text,
-                        tone: Tone::Error,
-                    });
-                }
-                "computer.safety.finished" => {
-                    backend.status("", Tone::Info).await;
-                    self.notify(SessionEvent::Status {
-                        text: String::new(),
-                        tone: Tone::Info,
+                        tone: kind.tone(),
                     });
                 }
                 "annotations.clear" if backend.screen.ink => {
@@ -346,6 +337,12 @@ impl Session<'_> {
                             }
                         } else if kind == "computer.ink" && cmd["tool"] == "text1" {
                             let text = cmd["text"].as_str().unwrap_or_default();
+                            #[cfg(target_os = "linux")]
+                            let text = if self.opts.bar && self.opts.native_x11() {
+                                text.strip_prefix("@label ").unwrap_or(text)
+                            } else {
+                                text
+                            };
                             if self.opts.transport() == Transport::Rust {
                                 println!("[SKYDIVE TEXT] {text}");
                             }
@@ -438,13 +435,8 @@ impl Session<'_> {
                 }
                 ControlCommand::TestOverlay => {
                     if let Some(renderer) = &renderer {
-                        for cmd in demo::sample_overlay_commands(screen) {
-                            if let Err(e) = renderer.apply(&cmd).await {
-                                self.notify(SessionEvent::Log(format!(
-                                    "Test overlay failed: {e:#}"
-                                )));
-                                break;
-                            }
+                        if let Err(e) = renderer.test_overlay(screen).await {
+                            self.notify(SessionEvent::Log(format!("Test overlay failed: {e:#}")));
                         }
                     } else {
                         self.notify(SessionEvent::Log(
@@ -500,7 +492,8 @@ impl Session<'_> {
         tokio::select! {
             result = self.receive(input,send) => result,
             result = self.commands(backend,commands) => result,
-            result = self.frames(capture) => result,
+            result = capture.layout_changed() => result,
+            result = self.frames(capture.clone()) => result,
             result = self.startup(), if self.opts.transport()==Transport::Rust => result,
             result = self.terminal(renderer), if self.opts.interactive => result,
             result = control_fut, if has_control => result,

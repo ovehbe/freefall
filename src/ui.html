@@ -268,6 +268,10 @@ async function connect(s) {
       const frame = ++serial;
       const bitmap = await createImageBitmap(new Blob([ev.data], {type:'image/jpeg'}));
       if (s === current && frame > displayed) {
+        if (displayed === 0 && (canvas.width !== bitmap.width || canvas.height !== bitmap.height)) {
+          canvas.width = bitmap.width;
+          canvas.height = bitmap.height;
+        }
         ctx.drawImage(bitmap, 0, 0);
         displayed = frame;
         markReady();

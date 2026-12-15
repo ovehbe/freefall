@@ -13,17 +13,64 @@ use tokio::{
 
 use crate::{ink::Tone, overlay::OutputTarget, protocol::Screen, sandbox::Sandbox};
 
+/// Keep safety events distinct from labels and confirmation prompts even when
+/// they have the same tone or an empty message.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StatusKind {
+    Message(Tone),
+    SafetyCheck,
+    SafetyBlocked,
+    SafetyFinished,
+}
+
+impl StatusKind {
+    pub fn tone(self) -> Tone {
+        match self {
+            Self::Message(tone) => tone,
+            Self::SafetyCheck => Tone::Warning,
+            Self::SafetyBlocked => Tone::Error,
+            Self::SafetyFinished => Tone::Info,
+        }
+    }
+}
+
 pub(crate) enum Request {
     Apply(Value, oneshot::Sender<Result<u8>>),
-    Status(String, Tone, oneshot::Sender<Result<()>>),
+    Status(String, StatusKind, oneshot::Sender<Result<()>>),
     Reset(oneshot::Sender<Result<()>>),
     Frame(oneshot::Sender<Result<Vec<u8>>>),
 }
 
 #[derive(Clone)]
-pub struct Renderer(mpsc::Sender<Request>);
+pub struct Renderer {
+    send: mpsc::Sender<Request>,
+    #[cfg(target_os = "linux")]
+    desktop: Option<std::sync::Arc<crate::backend::x11::Desktop>>,
+}
 
 impl Renderer {
+    fn new(send: mpsc::Sender<Request>) -> Self {
+        Self {
+            send,
+            #[cfg(target_os = "linux")]
+            desktop: None,
+        }
+    }
+
+    pub(crate) async fn test_overlay(&self, screen: Screen) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(desktop) = &self.desktop {
+            // Commit the complete test to the X server in one redraw.
+            let batch = crate::demo::display_samples(&desktop.layout);
+            self.apply(&Value::Array(batch)).await?;
+            return Ok(());
+        }
+        for cmd in crate::demo::sample_overlay_commands(screen) {
+            self.apply(&cmd).await?;
+        }
+        Ok(())
+    }
+
     pub fn sandbox(demo: bool) -> Result<Self> {
         let (send, mut requests) = mpsc::channel(8);
         thread::Builder::new()
@@ -38,8 +85,8 @@ impl Renderer {
                         Request::Frame(reply) => {
                             let _ = reply.send(sandbox.frame());
                         }
-                        Request::Status(text, tone, reply) => {
-                            sandbox.ink.set_status(text, tone);
+                        Request::Status(text, kind, reply) => {
+                            sandbox.ink.set_status(text, kind.tone());
                             let _ = reply.send(Ok(()));
                         }
                         Request::Reset(reply) => {
@@ -49,20 +96,31 @@ impl Renderer {
                     }
                 }
             })?;
-        Ok(Self(send))
+        Ok(Self::new(send))
     }
 
     #[cfg(target_os = "linux")]
-    pub async fn x11(screen: Screen, offset: (i32, i32), size: (u32, u32)) -> Result<Self> {
-        use crate::{ink::Ink, x11_overlay::X11Overlay};
-        use tiny_skia::Pixmap;
+    pub(crate) async fn x11(
+        snapshot: std::sync::Arc<crate::backend::x11::Desktop>,
+        preferences: Option<tokio::sync::watch::Sender<crate::x11_overlay::replies::Preferences>>,
+        mic: bool,
+    ) -> Result<Self> {
+        use crate::{
+            ink::Ink,
+            x11_overlay::{X11Overlay, replies::Replies},
+        };
+        let runtime = Handle::current();
+        let mut replies = preferences.map(|prefs| Replies::new(prefs, mic));
+        let desktop = snapshot.clone();
+        let bounds = desktop.layout.bounds;
+        let screen = desktop.layout.screen;
 
         let (send, mut requests) = mpsc::channel(8);
         let (started, ready) = oneshot::channel();
         thread::Builder::new()
             .name("x11-overlay".into())
             .spawn(move || {
-                let mut overlay = match X11Overlay::open(offset, size) {
+                let mut overlay = match X11Overlay::open((bounds.x, bounds.y), bounds.size()) {
                     Ok(overlay) => overlay,
                     Err(e) => {
                         let _ = started.send(Err(e));
@@ -74,23 +132,95 @@ impl Renderer {
                 }
                 let mut ink = Ink::new(screen.width, screen.height);
                 let redraw = |overlay: &mut X11Overlay, ink: &Ink| -> Result<()> {
-                    let mut pixels =
-                        Pixmap::new(size.0, size.1).context("Cannot allocate X11 ink buffer")?;
-                    ink.paint(&mut pixels, size.0 as i32, size.1 as i32)?;
+                    desktop.check()?;
+                    let mut pixels = desktop.layout.paint(ink)?;
+                    desktop.check()?;
                     overlay.present(pixels.data_mut())
                 };
-                while let Some(request) = requests.blocking_recv() {
+                loop {
+                    // Only poll the small handle while a reply exists. Idle renderers sleep.
+                    let request = if let Some(bubble) = replies.as_mut().filter(|b| b.active()) {
+                        if let Err(err) = bubble.tick(&desktop.layout) {
+                            eprintln!("[OVERLAY] Reply failed: {err:#}");
+                            bubble.clear();
+                        }
+                        match runtime.block_on(async {
+                            timeout(Duration::from_millis(25), requests.recv()).await
+                        }) {
+                            Ok(req) => req,
+                            Err(_) => continue,
+                        }
+                    } else {
+                        requests.blocking_recv()
+                    };
+                    let Some(request) = request else {
+                        break;
+                    };
                     match request {
                         Request::Apply(cmd, reply) => {
-                            let result = ink.apply(&cmd).and_then(|_| redraw(&mut overlay, &ink));
+                            let result = (|| -> Result<()> {
+                                desktop.check()?;
+                                if let Value::Array(batch) = &cmd {
+                                    for sample in batch {
+                                        ink.apply(sample)?;
+                                    }
+                                    redraw(&mut overlay, &ink)?;
+                                    if let Some(bubble) = &mut replies {
+                                        bubble.show(
+                                            &desktop.layout,
+                                            desktop.pointer()?,
+                                            "Drag the logo to move this reply.",
+                                            true,
+                                        )?;
+                                    }
+                                    return Ok(());
+                                }
+                                if let Some(bubble) = &mut replies {
+                                    if cmd["type"] == "computer.ink" && cmd["tool"] == "text1" {
+                                        if let Some(text) = ink.caption(&cmd, &desktop.layout)? {
+                                            return bubble.show(
+                                                &desktop.layout,
+                                                desktop.pointer()?,
+                                                text,
+                                                false,
+                                            );
+                                        }
+                                        return redraw(&mut overlay, &ink);
+                                    }
+                                    if cmd["type"]
+                                        .as_str()
+                                        .is_some_and(|s| s.rsplit('.').next() == Some("clear"))
+                                    {
+                                        bubble.clear();
+                                    }
+                                }
+                                ink.apply(&cmd)?;
+                                redraw(&mut overlay, &ink)
+                            })();
                             let _ = reply.send(result.map(|()| 0));
                         }
-                        Request::Status(text, tone, reply) => {
-                            ink.set_status(text, tone);
-                            let _ = reply.send(redraw(&mut overlay, &ink));
+                        Request::Status(text, kind, reply) => {
+                            let result = match (&mut replies, kind) {
+                                (
+                                    Some(bubble),
+                                    StatusKind::SafetyCheck
+                                    | StatusKind::SafetyBlocked
+                                    | StatusKind::SafetyFinished,
+                                ) => desktop.check().and_then(|_| {
+                                    bubble.safety(&desktop.layout, desktop.pointer()?, kind, text)
+                                }),
+                                _ => {
+                                    ink.set_status(text, kind.tone());
+                                    redraw(&mut overlay, &ink)
+                                }
+                            };
+                            let _ = reply.send(result);
                         }
                         Request::Reset(reply) => {
                             ink.reset();
+                            if let Some(bubble) = &mut replies {
+                                bubble.clear();
+                            }
                             let _ = reply.send(overlay.hide());
                         }
                         Request::Frame(reply) => {
@@ -103,7 +233,10 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("X11 overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(Self {
+            send,
+            desktop: Some(snapshot),
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -130,7 +263,7 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("Overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(Self::new(send))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -162,7 +295,7 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("GNOME overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(Self::new(send))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -198,7 +331,7 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("Windows overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(Self::new(send))
     }
 
     #[cfg(not(windows))]
@@ -216,7 +349,7 @@ impl Renderer {
     ) -> Result<T> {
         timeout(Duration::from_secs(3), async {
             let (reply, wait) = oneshot::channel();
-            if self.0.send(message(reply)).await.is_err() {
+            if self.send.send(message(reply)).await.is_err() {
                 bail!("Renderer unavailable");
             }
             wait.await.context("Renderer closed")?
@@ -231,7 +364,11 @@ impl Renderer {
     }
 
     pub async fn status(&self, text: &str, tone: Tone) -> Result<()> {
-        self.request(|reply| Request::Status(text.to_owned(), tone, reply))
+        self.display_status(text, StatusKind::Message(tone)).await
+    }
+
+    pub(crate) async fn display_status(&self, text: &str, kind: StatusKind) -> Result<()> {
+        self.request(|reply| Request::Status(text.to_owned(), kind, reply))
             .await
     }
 

@@ -80,8 +80,7 @@ struct OfferSlot {
 struct App {
     opts: Options,
     trace: Trace,
-    screen: Screen,
-    renderer: Option<Renderer>,
+    preview: Mutex<(Screen, Option<Renderer>)>,
     backend: Arc<AsyncMutex<Backend>>,
     active: Mutex<Option<OfferSlot>>,
     stop: CancellationToken,
@@ -130,7 +129,7 @@ async fn local_only(State(app): State<Shared>, request: Request, next: Next) -> 
 }
 
 async fn index(State(app): State<Shared>) -> Html<String> {
-    Html(page(&app.opts, app.screen))
+    Html(page(&app.opts, app.preview.lock().unwrap().0))
 }
 
 #[derive(Deserialize)]
@@ -150,10 +149,11 @@ async fn offer(State(app): State<Shared>, Json(body): Json<Offer>) -> Result<Res
         slot.used = true;
         slot.cancel.clone()
     };
+    let screen = app.preview.lock().unwrap().0;
     let reply = tokio::select! {
         biased;
         _ = cancel.cancelled()=>return Err(StatusCode::GONE),
-        result = protocol::signal(&app.opts,app.screen,&app.trace,&body.sdp)=>result,
+        result = protocol::signal(&app.opts,screen,&app.trace,&body.sdp)=>result,
     };
     match reply {
         Ok((status, sdp)) if status.is_success() => {
@@ -183,9 +183,15 @@ async fn overlay(app: Shared, test: bool) -> Response {
 }
 
 async fn update_overlay(app: &App, test: bool) -> Result<Option<Vec<u8>>> {
-    let renderer = app.renderer.as_ref().context("Overlay unavailable")?;
+    let (screen, renderer) = app.preview.lock().unwrap().clone();
+    let renderer = renderer.context("Overlay unavailable")?;
     if test {
-        let (x, y) = (app.screen.width as i32 / 2, app.screen.height as i32 / 2);
+        #[cfg(target_os = "linux")]
+        if app.opts.native_x11() {
+            renderer.test_overlay(screen).await?;
+            return Ok(None);
+        }
+        let (x, y) = (screen.width as i32 / 2, screen.height as i32 / 2);
         let points = [
             [x - 180, y - 70],
             [x + 180, y - 70],
@@ -314,13 +320,23 @@ async fn upgrade(
 ) -> Result<Response, StatusCode> {
     let id = Uuid::parse_str(&query.id).map_err(|_| StatusCode::BAD_REQUEST)?;
     // The next upgrade can arrive before the previous socket's close frame.
-    let backend = tokio::select! {
+    let mut backend = tokio::select! {
         biased;
         _ = app.stop.cancelled() => return Err(StatusCode::GONE),
         result = timeout(Duration::from_secs(1), app.backend.clone().lock_owned()) => {
             result.map_err(|_| StatusCode::CONFLICT)?
         }
     };
+    // A browser control page outlives individual connections. Re-resolve the
+    // same target for each Connect, never in the middle of a stream.
+    if app.opts.native_x11() {
+        backend.reset().await;
+        *backend = Backend::open(&app.opts).await.map_err(|e| {
+            eprintln!("[DISPLAY] {e:#}");
+            StatusCode::CONFLICT
+        })?;
+        *app.preview.lock().unwrap() = (backend.screen, backend.renderer.clone());
+    }
     *app.active.lock().unwrap() = Some(OfferSlot {
         id,
         cancel: app.stop.child_token(),
@@ -390,8 +406,7 @@ pub async fn run(opts: Options, backend: Backend, trace: Trace) -> Result<()> {
         trace,
         port,
         finished,
-        screen: backend.screen,
-        renderer: backend.renderer.clone(),
+        preview: Mutex::new((backend.screen, backend.renderer.clone())),
         backend: Arc::new(AsyncMutex::new(backend)),
         active: Mutex::new(None),
         stop: CancellationToken::new(),

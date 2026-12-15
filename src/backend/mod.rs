@@ -7,6 +7,8 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) mod portal;
 mod windows;
+#[cfg(target_os = "linux")]
+pub(crate) mod x11;
 
 use std::{
     sync::{Arc, RwLock},
@@ -23,7 +25,7 @@ use crate::{
     options::{Mode, Options},
     overlay::OutputTarget,
     protocol::Screen,
-    renderer::Renderer,
+    renderer::{Renderer, StatusKind},
     sandbox,
 };
 use android::Android;
@@ -48,24 +50,21 @@ pub struct Backend {
     pub step: u8,
 }
 
-async fn open_linux_overlay(monitor: &Monitor, demo: bool) -> Result<Option<Renderer>> {
+async fn open_linux_overlay(monitor: &Monitor, _opts: &Options) -> Result<Option<Renderer>> {
     #[cfg(target_os = "linux")]
-    if monitor.compositor == Compositor::X11 {
-        let dimensions = *monitor.dimensions.read().unwrap();
-        return match Renderer::x11(monitor.screen, monitor.offset, dimensions).await {
-            Ok(renderer) => {
-                println!("[OVERLAY] X11 click-through overlay ready");
-                Ok(Some(renderer))
-            }
-            Err(e) if demo => Err(e.context("X11 overlay failed")),
-            Err(e) => {
-                eprintln!("[OVERLAY] X11 unavailable: {e:#}");
-                Ok(None)
-            }
-        };
+    if let Some(desktop) = &monitor.x11 {
+        let preferences = _opts.bar.then(|| {
+            _opts
+                .replies
+                .clone()
+                .unwrap_or_else(|| tokio::sync::watch::channel(Default::default()).0)
+        });
+        let renderer = Renderer::x11(desktop.clone(), preferences, _opts.mic)
+            .await
+            .context("X11 overlay failed")?;
+        println!("[OVERLAY] X11 click-through overlay ready");
+        return Ok(Some(renderer));
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = demo;
     Ok(open_wayland_overlay(monitor).await)
 }
 
@@ -134,15 +133,18 @@ impl Backend {
                         let monitor = Monitor::from_portal(compositor, &opened);
                         (monitor, opened.input)
                     } else {
-                        (Monitor::detect().await?, None)
+                        (
+                            Monitor::detect(opts.display.clone().unwrap_or_default()).await?,
+                            None,
+                        )
                     };
                 #[cfg(not(target_os = "linux"))]
                 let monitor = {
                     let _ = compositor;
-                    Monitor::detect().await?
+                    Monitor::detect(opts.display.clone().unwrap_or_default()).await?
                 };
                 let renderer = if !opts.no_overlay {
-                    open_linux_overlay(&monitor, opts.demo).await?
+                    open_linux_overlay(&monitor, opts).await?
                 } else {
                     None
                 };
@@ -205,8 +207,12 @@ impl Backend {
     }
 
     pub async fn status(&self, text: &str, tone: Tone) {
+        self.display_status(text, StatusKind::Message(tone)).await;
+    }
+
+    pub(crate) async fn display_status(&self, text: &str, kind: StatusKind) {
         if let Some(renderer) = &self.renderer
-            && let Err(e) = renderer.status(text, tone).await
+            && let Err(e) = renderer.display_status(text, kind).await
         {
             eprintln!("[OVERLAY] Status failed: {e:#}");
         }

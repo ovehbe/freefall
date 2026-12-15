@@ -255,8 +255,8 @@ impl GnomeOverlay {
                     };
                     let _ = reply.send(res);
                 }
-                Request::Status(text, tone, reply) => {
-                    self.ink.set_status(text, tone);
+                Request::Status(text, kind, reply) => {
+                    self.ink.set_status(text, kind.tone());
                     let _ = reply.send(self.redraw().await);
                 }
                 Request::Reset(reply) => {

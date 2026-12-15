@@ -153,10 +153,8 @@ mod linux {
                 return;
             };
             match event {
-                zxdg_output_v1::Event::Name { name } => {
-                    if info.name.is_none() {
-                        info.name = Some(name);
-                    }
+                zxdg_output_v1::Event::Name { name } if info.name.is_none() => {
+                    info.name = Some(name);
                 }
                 zxdg_output_v1::Event::LogicalPosition { x, y } => {
                     info.logical_pos = Some((x, y));
@@ -464,8 +462,8 @@ mod linux {
                                 let result = self.ink.apply(&cmd).and_then(|_|self.redraw()).map(|_|0);
                                 let _ = reply.send(result);
                             }
-                            Some(Request::Status(text,tone,reply)) => {
-                                self.ink.set_status(text,tone);
+                            Some(Request::Status(text,kind,reply)) => {
+                                self.ink.set_status(text,kind.tone());
                                 let _ = reply.send(self.redraw());
                             }
                             Some(Request::Reset(reply)) => {
@@ -799,8 +797,8 @@ mod windows_overlay {
                                         self.ink.apply(&cmd).and_then(|_| self.redraw()).map(|_| 0);
                                     let _ = reply.send(result);
                                 }
-                                Request::Status(text, tone, reply) => {
-                                    self.ink.set_status(text, tone);
+                                Request::Status(text, kind, reply) => {
+                                    self.ink.set_status(text, kind.tone());
                                     let _ = reply.send(self.redraw());
                                 }
                                 Request::Reset(reply) => {

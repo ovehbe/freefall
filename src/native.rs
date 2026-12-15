@@ -104,7 +104,10 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
     let mut interrupted = false;
     let result = {
         let exchange = async {
-            handshake(opts, &backend, &mut worker, &trace).await?;
+            tokio::select! {
+                result = handshake(opts, &backend, &mut worker, &trace) => result?,
+                result = backend.capture.layout_changed() => result?,
+            }
             let stdin = worker.writer.take().context("Media input closed")?;
             // Finish writing any in-flight packet before closing the pipe.
             writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
@@ -221,7 +224,10 @@ pub async fn run_controlled(
 
     let result = {
         let exchange = async {
-            handshake(opts, &backend, &mut worker, &trace).await?;
+            tokio::select! {
+                result = handshake(opts, &backend, &mut worker, &trace) => result?,
+                result = backend.capture.layout_changed() => result?,
+            }
             let stdin = worker.writer.take().context("Media input closed")?;
             writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
             tokio::select! {

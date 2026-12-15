@@ -16,6 +16,8 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
+pub(crate) mod replies;
+
 const PUT_IMAGE_HEADER: usize = 24;
 
 #[derive(Clone, Copy)]

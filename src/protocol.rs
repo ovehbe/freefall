@@ -76,7 +76,14 @@ impl Screen {
         });
         if self.ink {
             computer["drawing"] = json!({"supported":["ink","annotations.clear"]});
-            context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels. Answer spoken or typed questions on screen with a brief, readable text1 ink reply. Leave room for the reply and keep it visible until the next request.");
+            context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels. Answer spoken or typed questions on screen with a brief, readable text1 ink reply.");
+            if opts.bar && opts.native_x11() {
+                context.push_str(" Freefall displays each answer in a floating caption automatically. Use one text1 command per answer. Only for labels attached to objects, prefix the text1 string with '@label ' and give the position of the label. Keep labels short. Do not type responses into Freefall.");
+            } else {
+                context.push_str(
+                    " Leave room for the reply and keep it visible until the next request.",
+                );
+            }
             if opts.has_local_actions() {
                 opts.actions.describe(&mut context);
             } else {
