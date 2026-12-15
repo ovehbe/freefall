@@ -22,7 +22,7 @@
 
 ## Freefall X11 build
 
-This copy adds click-through ink to Freefall 0.2.0 on X11. See [X11.md](X11.md) to build, test or remove the separate launcher. The upstream downloads above contain the original release.
+On native Linux X11, use **Display** in the bar to share the primary screen, one connector, or the entire desktop. **Save default** remembers the choice. Run `bash test-displays.sh` on an amd64 X11 desktop to build and test locally before installing. See [X11.md](X11.md) for the visual checks, local Debian package, and rollback. The upstream downloads above contain the original release.
 
 ## Supported environments
 
@@ -32,7 +32,7 @@ This copy adds click-through ink to Freefall 0.2.0 on X11. See [X11.md](X11.md) 
 | **Linux — Sway** *(Wayland)* | `grim` | `wlr-layer-shell` + fractional scaling | Compositor-scoped `freefall-wayland` + `wtype` | PulseAudio / PipeWire-Pulse (`pacat`) |
 | **Linux — KDE Plasma** *(Wayland)* | XDG Desktop Portal `ScreenCast` + PipeWire (`restore_token`) | `wlr-layer-shell` (`xdg-output` monitor matching + fractional scaling) | Combined `RemoteDesktop` + `libei` (EIS) with D-Bus fallback; KRunner & KWin hotkeys | PulseAudio / PipeWire-Pulse (`pacat`) |
 | **Linux — GNOME** *(Wayland)* | XDG Desktop Portal `ScreenCast` + PipeWire (`restore_token`) | Optional GNOME Shell 45–50 extension (`freefall --install-gnome-extension`) | Combined `RemoteDesktop` + `libei` (EIS) with D-Bus fallback; GNOME Overview & workspace hotkeys | PulseAudio / PipeWire-Pulse (`pacat`) |
-| **Linux — X11** | `xcap` (primary monitor) | X SHAPE 1.1 with a transparent, input-free window | XTest (`enigo`) | PulseAudio / PipeWire-Pulse (`pacat`) |
+| **Linux — X11** | xcap and XRandR, selected output or arranged desktop | X SHAPE 1.1 with a transparent, input-free window | XTest (`enigo`) | PulseAudio / PipeWire-Pulse (`pacat`) |
 | **Windows** *(x86_64)* | `xcap` (primary monitor) | Native Win32 layered window (`WS_EX_LAYERED \| WS_EX_TRANSPARENT`) | `enigo` (SendInput) | Native WASAPI (`cpal`) |
 | **Android** *(ADB)* | `adb exec-out screencap` (540×1200 portrait) | Not available | `adb shell input` (taps, swipes, ASCII text, nav keys) | — |
 | **Sandbox** *(default)* | Built-in synthetic two-button desktop (pure Rust) | Rendered directly into the sandbox stream | Virtual pointer, keyboard, and buttons | Optional |
@@ -72,7 +72,7 @@ nix run . -- --mode linux --bar
 freefall.exe --mode windows --bar
 ```
 
-- **Test overlay** works offline before connecting.
+- **Test overlay** works offline before connecting. On X11 it labels each selected display. `--mode linux --list-displays` lists connector names, pixel sizes and positions. `--display all`, `--display primary` or `--display DisplayPort-0` overrides a saved target for this launch.
 - **Connect** starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
 - **Wake** toggles offline hands-free voice triggering on or off (off by default): say **“hey freefall”** to start a voice session and **“stop freefall”** to immediately stop it locally, release held input, and clear the overlay.
 - Pressing `Esc` twice while the bar is focused immediately stops the session, releases any held input, and clears the overlay.

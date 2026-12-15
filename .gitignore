@@ -5,6 +5,7 @@ result
 result-*
 
 /target/
+/dist/
 /.deps/
 *.jsonl
 .envrc.local

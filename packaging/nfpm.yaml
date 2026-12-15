@@ -52,6 +52,12 @@ overrides:
       - libxkbcommon0
       - libgbm1
       - libxcb1
+      - libc6
+      - libgcc-s1
+      - libstdc++6
+      - libx11-6
+      - libxkbcommon-x11-0
+      - libgl1
     recommends:
       - pulseaudio-utils
       - grim
