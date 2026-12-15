@@ -323,12 +323,15 @@ impl Linux {
                 "Provide an absolute on-screen position after a failed move"
             );
         }
-        let target = self.cursor.resolve(cmd, self.monitor.screen, self.x11())?;
+        self.cursor.resolve(cmd, self.monitor.screen, self.x11())
+    }
+
+    fn pointer_position(&self, cursor: Cursor) -> Result<(i32, i32)> {
         #[cfg(target_os = "linux")]
         if let Some(desktop) = &self.monitor.x11 {
-            desktop.layout.position(target)?;
+            return desktop.layout.position(cursor);
         }
-        Ok(target)
+        Ok(self.monitor.position(cursor))
     }
 
     async fn move_to(&mut self, cursor: Cursor) -> Result<()> {
@@ -340,7 +343,7 @@ impl Linux {
             }
             desktop.check()?;
         }
-        let (sx, sy) = self.monitor.position(cursor);
+        let (sx, sy) = self.pointer_position(cursor)?;
         if self.sway() {
             let screen = self.monitor.screen;
             self.devices()
@@ -398,12 +401,9 @@ impl Linux {
             portal.button(code, down).await?;
         } else if self.x11() {
             let enigo_button = keys::enigo_button(button)?;
-            let expected = self.monitor.position(self.cursor);
-            #[cfg(target_os = "linux")]
-            if down && let Some(desktop) = &self.monitor.x11 {
-                desktop.check()?;
-                desktop.layout.position(self.cursor)?;
-            }
+            let expected = down
+                .then(|| self.pointer_position(self.cursor))
+                .transpose()?;
             let dir = if down {
                 Direction::Press
             } else {
@@ -411,7 +411,7 @@ impl Linux {
             };
             self.enigo_input(!down, move |enigo| {
                 ensure!(
-                    !down || enigo.location()? == expected,
+                    expected.is_none() || Some(enigo.location()?) == expected,
                     "X11 pointer moved before press"
                 );
                 enigo
@@ -888,6 +888,20 @@ impl Linux {
 
     async fn drag(&mut self, cmd: &Value, button: &str) -> Result<()> {
         keys::button(button)?;
+        if self.x11() {
+            for key in ["from", "to"] {
+                if let Some(point) = cmd.get(key) {
+                    ensure!(
+                        point.get("x").is_some() || point.get("y").is_some(),
+                        "Invalid drag {key} coordinate"
+                    );
+                }
+            }
+            ensure!(
+                cmd.get("path").is_none(),
+                "Use from/to or held moves for an X11 drag path"
+            );
+        }
         let start = self.pointer_target(cmd.get("from").unwrap_or(&Value::Null))?;
         let target = cmd.get("to").unwrap_or(cmd);
         let held = target.get("x").is_none() && target.get("y").is_none();
@@ -1010,13 +1024,16 @@ impl Linux {
                     release_result?;
                 } else if self.x11() {
                     // A lone numeric y is the legacy scroll delta, not a position.
-                    let legacy = cmd.get("x").is_none()
-                        && cmd.get("dy").is_none()
-                        && cmd.get("delta_y").is_none()
+                    let vertical = cmd.get("dy").is_some() || cmd.get("delta_y").is_some();
+                    let legacy = !vertical
+                        && cmd.get("x").is_none()
+                        && cmd.get("dx").is_none()
+                        && cmd.get("delta_x").is_none()
                         && cmd["y"].is_number();
+                    let dy = if vertical || legacy { dy } else { 0 };
                     let target = self.pointer_target(if legacy { &Value::Null } else { cmd })?;
                     self.move_to(target).await?;
-                    let expected = self.monitor.position(target);
+                    let expected = self.pointer_position(target)?;
                     self.start_pointer_modifiers().await?;
                     let scroll_result = self
                         .with_enigo(move |enigo| {

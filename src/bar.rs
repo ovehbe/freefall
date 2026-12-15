@@ -12,7 +12,6 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Pos2, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Vec2, ViewportBuilder, ViewportCommand,
 };
-use serde_json::json;
 use tokio::{runtime::Handle, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -455,16 +454,6 @@ struct ActiveSession {
 struct PreviewOverlay {
     renderer: Renderer,
     screen: Screen,
-}
-
-async fn clear_preview(preview: &mut Option<PreviewOverlay>) {
-    if let Some(p) = preview.as_ref() {
-        let _ = p
-            .renderer
-            .apply(&json!({"type": "annotations.clear"}))
-            .await;
-        let _ = p.renderer.status("", Tone::Info).await;
-    }
 }
 
 async fn drop_preview(preview: &mut Option<PreviewOverlay>) {
@@ -947,7 +936,7 @@ fn spawn_driver(
                             if let Some(session) = &active {
                                 let _ = session.control.send(ControlCommand::ClearOverlay).await;
                             }
-                            clear_preview(&mut preview).await;
+                            drop_preview(&mut preview).await;
                             emit_session(&events, &repaint, SessionEvent::Cleared);
                         }
                         BarAction::Shutdown => {

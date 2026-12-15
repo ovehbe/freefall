@@ -104,7 +104,13 @@ async fn exercise() -> Result<()> {
     backend
         .execute(&json!({"type":"computer.scroll","x":230,"y":345,"dy":-40}))
         .await?;
-    assert_eq!(press_events()?, [(1, 145, 120), (5, 230, 345)]);
+    backend
+        .execute(&json!({"type":"computer.scroll","x":230,"y":345,"dx":-40}))
+        .await?;
+    assert_eq!(
+        press_events()?,
+        [(1, 145, 120), (5, 230, 345), (7, 230, 345)]
+    );
     backend
         .execute(&json!({"type":"computer.drag","from":{"x":200,"y":250},"to":{"x":500,"y":350}}))
         .await?;
@@ -112,6 +118,7 @@ async fn exercise() -> Result<()> {
     assert_eq!((pointer().root_x, pointer().root_y), (500, 350));
     assert!(!held());
     for cmd in [
+        json!({"type":"computer.drag","from":{"x":120,"y":110},"to":{}}),
         json!({"type":"computer.drag","from":{"x":120,"y":110},"to":{"x":2000,"y":120}}),
         json!({"type":"computer.click"}),
         json!({"type":"computer.scroll","x":2000,"y":300,"dy":40}),
