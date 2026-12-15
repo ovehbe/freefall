@@ -10,7 +10,7 @@ use x11rb::{
     connection::Connection,
     protocol::{
         randr::{ConnectionExt as _, NotifyMask, SetConfig},
-        xproto::{ConnectionExt as _, ImageFormat, ImageOrder, VisualClass},
+        xproto::{AtomEnum, ConnectionExt as _, ImageFormat, ImageOrder, VisualClass},
     },
     rust_connection::RustConnection,
 };
@@ -397,6 +397,42 @@ impl Desktop {
         });
         desktop.check()?;
         Ok(desktop)
+    }
+
+    // WM_CLASS belongs to the client, not necessarily the focused child or
+    // the window manager's frame. Check at injection time on the input worker.
+    pub fn check_target(&self, keyboard: bool) -> Result<()> {
+        let focus = if keyboard {
+            self.conn.get_input_focus()?.reply()?.focus
+        } else {
+            1
+        };
+        // PointerRoot (1) dispatches keyboard events under the pointer.
+        let under_pointer = focus == 1 || focus == self.root;
+        let mut window = if under_pointer { self.root } else { focus };
+        for _ in 0..64 {
+            if under_pointer {
+                window = self.conn.query_pointer(window)?.reply()?.child;
+            }
+            if window == 0 || window == self.root {
+                return Ok(());
+            }
+            let prop = self
+                .conn
+                .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)?
+                .reply()?;
+            ensure!(
+                !prop
+                    .value
+                    .split(|b| *b == 0)
+                    .any(|part| part == b"freefall-bar"),
+                "Freefall controls are protected. Focus the destination app first"
+            );
+            if !under_pointer {
+                window = self.conn.query_tree(window)?.reply()?.parent;
+            }
+        }
+        anyhow::bail!("Unable to verify the X11 input target")
     }
 
     fn changed(&self) -> Result<bool> {

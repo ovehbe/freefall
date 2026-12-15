@@ -53,6 +53,14 @@ use crate::{
     process::{Worker, command, output, run},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum X11Action {
+    Move,
+    Pointer,
+    Keyboard,
+    Release,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum InputBackend {
     Sway,
@@ -228,21 +236,18 @@ impl Linux {
         )
     }
 
-    async fn with_enigo<F>(&mut self, op: F) -> Result<()>
-    where
-        F: FnOnce(&mut Enigo) -> Result<()> + Send + 'static,
-    {
-        self.enigo_input(false, op).await
-    }
-
-    async fn enigo_input<F>(&mut self, releasing: bool, op: F) -> Result<()>
+    async fn enigo_input<F>(&mut self, action: X11Action, op: F) -> Result<()>
     where
         F: FnOnce(&mut Enigo) -> Result<()> + Send + 'static,
     {
         #[cfg(target_os = "linux")]
-        let desktop = self.monitor.x11.clone().filter(|_| !releasing);
+        let desktop = self
+            .monitor
+            .x11
+            .clone()
+            .filter(|_| action != X11Action::Release);
         #[cfg(not(target_os = "linux"))]
-        let _ = releasing;
+        let _ = action;
         let enigo = if let Some(existing) = &self.enigo {
             existing.clone()
         } else {
@@ -268,6 +273,9 @@ impl Linux {
                 #[cfg(target_os = "linux")]
                 if let Some(desktop) = desktop {
                     desktop.check()?;
+                    if matches!(action, X11Action::Keyboard | X11Action::Pointer) {
+                        desktop.check_target(action == X11Action::Keyboard)?;
+                    }
                 }
                 op(&mut guard)
             }),
@@ -359,7 +367,7 @@ impl Linux {
         } else if let Some(portal) = &mut self.portal {
             portal.move_to(cursor, self.monitor.screen).await?;
         } else if self.x11() {
-            self.with_enigo(move |enigo| {
+            self.enigo_input(X11Action::Move, move |enigo| {
                 enigo
                     .move_mouse(sx, sy, Coordinate::Abs)
                     .map_err(|e| anyhow!("X11 pointer move failed: {e}"))?;
@@ -409,15 +417,22 @@ impl Linux {
             } else {
                 Direction::Release
             };
-            self.enigo_input(!down, move |enigo| {
-                ensure!(
-                    expected.is_none() || Some(enigo.location()?) == expected,
-                    "X11 pointer moved before press"
-                );
-                enigo
-                    .button(enigo_button, dir)
-                    .map_err(|e| anyhow!("X11 mouse button failed: {e}"))
-            })
+            self.enigo_input(
+                if down {
+                    X11Action::Pointer
+                } else {
+                    X11Action::Release
+                },
+                move |enigo| {
+                    ensure!(
+                        expected.is_none() || Some(enigo.location()?) == expected,
+                        "X11 pointer moved before press"
+                    );
+                    enigo
+                        .button(enigo_button, dir)
+                        .map_err(|e| anyhow!("X11 mouse button failed: {e}"))
+                },
+            )
             .await?;
         } else {
             let action = if down { 0x40 } else { 0x80 };
@@ -447,7 +462,7 @@ impl Linux {
         if !self.pending_enigo_keys.is_empty() {
             let keys: Vec<EnigoKey> = self.pending_enigo_keys.drain(..).rev().collect();
             if self.enigo.is_some() {
-                self.enigo_input(true, move |enigo| {
+                self.enigo_input(X11Action::Release, move |enigo| {
                     for key in keys {
                         enigo
                             .key(key, Direction::Release)
@@ -490,7 +505,7 @@ impl Linux {
                 .map(|m| keys::enigo_modifier(m))
                 .collect::<Result<_>>()?;
             self.pending_enigo_keys = mods.clone();
-            self.with_enigo(move |enigo| {
+            self.enigo_input(X11Action::Keyboard, move |enigo| {
                 for key in mods {
                     enigo
                         .key(key, Direction::Press)
@@ -526,7 +541,7 @@ impl Linux {
                 keys::enigo_key(key)?
             };
         self.pending_enigo_keys = enigo_mods.clone();
-        self.with_enigo(move |enigo| {
+        self.enigo_input(X11Action::Keyboard, move |enigo| {
             for &m in &enigo_mods {
                 enigo
                     .key(m, Direction::Press)
@@ -664,7 +679,7 @@ impl Linux {
         if self.x11() {
             let owned = text.to_owned();
             return self
-                .with_enigo(move |enigo| {
+                .enigo_input(X11Action::Keyboard, move |enigo| {
                     enigo
                         .text(&owned)
                         .map_err(|e| anyhow!("X11 text input failed: {e}"))
@@ -1036,7 +1051,7 @@ impl Linux {
                     let expected = self.pointer_position(target)?;
                     self.start_pointer_modifiers().await?;
                     let scroll_result = self
-                        .with_enigo(move |enigo| {
+                        .enigo_input(X11Action::Pointer, move |enigo| {
                             ensure!(
                                 enigo.location()? == expected,
                                 "X11 pointer moved before scroll"

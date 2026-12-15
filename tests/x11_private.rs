@@ -8,6 +8,7 @@ use std::{env, process::Command, time::Duration};
 use x11rb::{
     connection::Connection,
     protocol::{Event, randr::ConnectionExt as _, xproto::*},
+    wrapper::ConnectionExt as _,
 };
 
 #[test]
@@ -53,7 +54,7 @@ async fn exercise() -> Result<()> {
     let id = conn.generate_id()?;
     let attrs = CreateWindowAux::new()
         .background_pixel(0x2050d0)
-        .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE);
+        .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::KEY_PRESS);
     conn.create_window(
         0,
         id,
@@ -91,6 +92,56 @@ async fn exercise() -> Result<()> {
     ]);
     let mut backend = Backend::open(&opts).await?;
     assert!(!backend.screen.ink);
+    let child = conn.generate_id()?;
+    conn.create_window(
+        0,
+        child,
+        id,
+        0,
+        0,
+        80,
+        70,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &attrs,
+    )?
+    .check()?;
+    conn.map_window(child)?.check()?;
+    conn.set_input_focus(InputFocus::PARENT, child, x11rb::CURRENT_TIME)?
+        .check()?;
+    conn.change_property8(
+        PropMode::REPLACE,
+        id,
+        AtomEnum::WM_CLASS,
+        AtomEnum::STRING,
+        b"\0freefall-bar\0",
+    )?
+    .check()?;
+    let text = json!({"type":"computer.text", "text":"hello"});
+    for cmd in [
+        &text,
+        &json!({"type":"computer.press","key":"enter"}),
+        &json!({"type":"computer.click","x":15,"y":10}),
+    ] {
+        let err = backend.execute(cmd).await.unwrap_err();
+        assert!(err.to_string().contains("protected"), "{err:#}");
+    }
+    let key_events = || -> Result<usize> {
+        let mut count = 0;
+        conn.get_input_focus()?.reply()?;
+        while let Some(event) = conn.poll_for_event()? {
+            assert!(!matches!(event, Event::ButtonPress(_)));
+            count += usize::from(matches!(event, Event::KeyPress(_)));
+        }
+        Ok(count)
+    };
+    assert_eq!(key_events()?, 0);
+    conn.delete_property(id, AtomEnum::WM_CLASS.into())?
+        .check()?;
+    backend.execute(&text).await?;
+    assert!(key_events()? >= 5);
+    conn.destroy_window(child)?.check()?;
     let pixels = image::load_from_memory(&backend.capture.jpeg().await?)?.into_rgb8();
     assert_eq!(pixels.dimensions(), (1280, 720));
     let p = pixels.get_pixel(620, 340);

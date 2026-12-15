@@ -1655,7 +1655,11 @@ impl eframe::App for BarApp {
                             && let Some(action) = self.state.submit_prompt()
                         {
                             self.dispatch(action);
-                            input.request_focus();
+                            if self.state.base_opts.native_x11() {
+                                input.surrender_focus();
+                            } else {
+                                input.request_focus();
+                            }
                         }
                     });
                 });
