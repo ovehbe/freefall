@@ -20,6 +20,10 @@
 
 ---
 
+## Freefall X11 build
+
+This copy adds click-through ink to Freefall 0.2.0 on X11. See [X11.md](X11.md) to build, test or remove the separate launcher. The upstream downloads above contain the original release.
+
 ## Supported environments
 
 | Environment | Screen capture | Click-through ink overlay | Input & hotkeys | Audio (`--mic` / playback) |
