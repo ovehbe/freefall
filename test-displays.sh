@@ -4,6 +4,18 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 umask 077
 root=$(pwd -P)
+# Manual audio testing is separate from the credential-free packaging checks.
+# Keep the real user profile, but never start listening or sharing on launch.
+case ${1:-} in
+    --live-controls)
+        [[ -x target/release/freefall ]] || { echo 'Build first with bash test-displays.sh.' >&2; exit 1; }
+        (cd target/release && sha256sum --check --strict SHA256SUMS)
+        echo 'Normal controls. Wake starts listening. Connect or a wake phrase can share all displays.'
+        exec "$root/target/release/freefall" --mode linux --bar --display all --no-wake-word --bar-theme dark
+        ;;
+    "") ;;
+    *) echo 'Usage: bash test-displays.sh [--live-controls]' >&2; exit 2 ;;
+esac
 mkdir -p .deps
 work=$(mktemp -d "$root/.deps/displays.XXXXXXXX")
 step=prerequisites
@@ -73,6 +85,7 @@ for display in primary "$other" all; do
 done
 printf '\nChoose a display, Test overlay, click through the ink, and Clear overlay.\n'
 printf 'Repeat on All displays. Close the bar to return to this terminal.\n'
+printf 'Mic, Wake and Connect are disabled in this preview. For a separate manual test, use bash test-displays.sh --live-controls.\n'
 "$app" --mode linux --bar --display all --no-wake-word --offline-preview
 "$app" --mode linux --list-displays | cmp - "$work/outputs" || fail 'The display list changed. Repeat the test.'
 read -r -p 'Correct displays and labels, successful clicks through ink, and everything cleared? [y/N] ' answer
