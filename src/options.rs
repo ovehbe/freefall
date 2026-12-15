@@ -134,6 +134,70 @@ pub enum BarTheme {
     Dark,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DisplayTarget {
+    #[default]
+    Primary,
+    All,
+    Output(String),
+}
+
+impl std::str::FromStr for DisplayTarget {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        ensure!(
+            !s.is_empty() && s.len() <= 255 && !s.chars().any(char::is_control),
+            "Use primary, all, or a connector from --list-displays"
+        );
+        Ok(match s {
+            "primary" => Self::Primary,
+            "all" => Self::All,
+            name => Self::Output(name.to_owned()),
+        })
+    }
+}
+
+impl std::fmt::Display for DisplayTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Primary => "primary",
+            Self::All => "all",
+            Self::Output(name) => name,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DisplayTarget {
+    fn preference() -> Option<PathBuf> {
+        default_config_dir().map(|d| d.join("freefall/display"))
+    }
+
+    pub(crate) fn save(&self) -> Result<()> {
+        let path = Self::preference().context("Cannot find configuration directory")?;
+        self.write_to(&path)
+    }
+
+    fn write_to(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
+        let parent = path.parent().context("Missing preference directory")?;
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        writeln!(file, "{self}")?;
+        file.persist(path)?;
+        Ok(())
+    }
+
+    fn read_from(path: &Path) -> Result<Option<Self>> {
+        match std::fs::read_to_string(path) {
+            Ok(s) => Ok(Some(s.trim_end_matches(['\r', '\n']).parse()?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "freefall",
@@ -207,6 +271,15 @@ pub struct Options {
     /// Capture target.
     #[arg(long, value_enum, default_value = "sandbox")]
     pub mode: Mode,
+    /// Print active output names, pixel sizes and positions on native Linux X11 and exit.
+    #[arg(long, conflicts_with = "display")]
+    pub list_displays: bool,
+    /// Select primary, all, or an exact output name on native Linux X11.
+    #[arg(long, value_name = "TARGET")]
+    pub display: Option<DisplayTarget>,
+    /// Restrict the test bar to offline previews. No sessions, microphone or wake listener.
+    #[arg(long, requires_all = ["bar", "no_wake_word"], conflicts_with = "mic", hide = true)]
+    pub offline_preview: bool,
     /// Initial instruction. Without options freefall runs a two-click sandbox task.
     #[arg(long)]
     prompt: Option<String>,
@@ -258,6 +331,50 @@ pub struct Options {
 }
 
 impl Options {
+    pub(crate) fn native_x11(&self) -> bool {
+        cfg!(target_os = "linux")
+            && self.mode == Mode::Linux
+            && crate::backend::capture::current_compositor()
+                == crate::backend::capture::Compositor::X11
+            && env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland")
+    }
+
+    /// Run before session configuration, tracing, wake listening and authentication.
+    /// Returns true when the listing command is complete.
+    pub fn prepare_display(&mut self) -> Result<bool> {
+        if !self.native_x11() {
+            ensure!(
+                self.display.is_none() && !self.list_displays,
+                "--display and --list-displays require --mode linux on a native X11 desktop"
+            );
+            return Ok(false);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use crate::backend::x11;
+            if self.list_displays {
+                x11::list()?;
+                return Ok(true);
+            }
+            if self.login || self.probe || self.install_gnome_extension {
+                return Ok(false);
+            }
+            let explicit = self.display.is_some();
+            if !explicit && let Some(path) = DisplayTarget::preference() {
+                self.display = DisplayTarget::read_from(&path)
+                    .with_context(|| format!("Reading {}", path.display()))?;
+            }
+            // Leave a missing saved output selected in the bar so the user can
+            // replace it. Never silently fall back to a different display.
+            if (explicit || !self.bar)
+                && let Some(target) = &self.display
+            {
+                x11::Layout::resolve(&x11::outputs()?, target)?;
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn has_local_actions(&self) -> bool {
         self.mode.is_desktop() && !self.actions.is_empty()
     }

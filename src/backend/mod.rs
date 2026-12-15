@@ -7,6 +7,8 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) mod portal;
 mod windows;
+#[cfg(target_os = "linux")]
+pub(crate) mod x11;
 
 use std::{
     sync::{Arc, RwLock},
@@ -48,24 +50,15 @@ pub struct Backend {
     pub step: u8,
 }
 
-async fn open_linux_overlay(monitor: &Monitor, demo: bool) -> Result<Option<Renderer>> {
+async fn open_linux_overlay(monitor: &Monitor) -> Result<Option<Renderer>> {
     #[cfg(target_os = "linux")]
-    if monitor.compositor == Compositor::X11 {
-        let dimensions = *monitor.dimensions.read().unwrap();
-        return match Renderer::x11(monitor.screen, monitor.offset, dimensions).await {
-            Ok(renderer) => {
-                println!("[OVERLAY] X11 click-through overlay ready");
-                Ok(Some(renderer))
-            }
-            Err(e) if demo => Err(e.context("X11 overlay failed")),
-            Err(e) => {
-                eprintln!("[OVERLAY] X11 unavailable: {e:#}");
-                Ok(None)
-            }
-        };
+    if let Some(desktop) = &monitor.x11 {
+        let renderer = Renderer::x11(desktop.clone())
+            .await
+            .context("X11 overlay failed")?;
+        println!("[OVERLAY] X11 click-through overlay ready");
+        return Ok(Some(renderer));
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = demo;
     Ok(open_wayland_overlay(monitor).await)
 }
 
@@ -134,15 +127,18 @@ impl Backend {
                         let monitor = Monitor::from_portal(compositor, &opened);
                         (monitor, opened.input)
                     } else {
-                        (Monitor::detect().await?, None)
+                        (
+                            Monitor::detect(opts.display.clone().unwrap_or_default()).await?,
+                            None,
+                        )
                     };
                 #[cfg(not(target_os = "linux"))]
                 let monitor = {
                     let _ = compositor;
-                    Monitor::detect().await?
+                    Monitor::detect(opts.display.clone().unwrap_or_default()).await?
                 };
                 let renderer = if !opts.no_overlay {
-                    open_linux_overlay(&monitor, opts.demo).await?
+                    open_linux_overlay(&monitor).await?
                 } else {
                     None
                 };

@@ -15,7 +15,6 @@ use tokio::{
 
 use crate::{
     backend::{Backend, Capture},
-    demo,
     ink::Tone,
     options::{Options, Transport},
     protocol::{self, Screen, Trace},
@@ -438,13 +437,8 @@ impl Session<'_> {
                 }
                 ControlCommand::TestOverlay => {
                     if let Some(renderer) = &renderer {
-                        for cmd in demo::sample_overlay_commands(screen) {
-                            if let Err(e) = renderer.apply(&cmd).await {
-                                self.notify(SessionEvent::Log(format!(
-                                    "Test overlay failed: {e:#}"
-                                )));
-                                break;
-                            }
+                        if let Err(e) = renderer.test_overlay(screen).await {
+                            self.notify(SessionEvent::Log(format!("Test overlay failed: {e:#}")));
                         }
                     } else {
                         self.notify(SessionEvent::Log(
@@ -500,7 +494,8 @@ impl Session<'_> {
         tokio::select! {
             result = self.receive(input,send) => result,
             result = self.commands(backend,commands) => result,
-            result = self.frames(capture) => result,
+            result = capture.layout_changed() => result,
+            result = self.frames(capture.clone()) => result,
             result = self.startup(), if self.opts.transport()==Transport::Rust => result,
             result = self.terminal(renderer), if self.opts.interactive => result,
             result = control_fut, if has_control => result,

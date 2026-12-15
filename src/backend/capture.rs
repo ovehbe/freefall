@@ -186,6 +186,8 @@ pub struct Monitor {
     xcap_target: Option<(u32, i32, i32)>,
     #[cfg(target_os = "linux")]
     portal: Option<PortalCapture>,
+    #[cfg(target_os = "linux")]
+    pub(crate) x11: Option<Arc<super::x11::Desktop>>,
     wayland_capture: Arc<AtomicU8>,
 }
 
@@ -208,6 +210,8 @@ impl Monitor {
             xcap_target: None,
             #[cfg(target_os = "linux")]
             portal: None,
+            #[cfg(target_os = "linux")]
+            x11: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         }
     }
@@ -224,17 +228,41 @@ impl Monitor {
             screen: opened.screen,
             xcap: None,
             portal: Some(opened.capture.clone()),
+            #[cfg(target_os = "linux")]
+            x11: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         }
     }
 
-    pub async fn detect() -> Result<Self> {
+    pub async fn detect(target: crate::options::DisplayTarget) -> Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = target;
         let compositor = current_compositor();
         match compositor {
             Compositor::Hyprland => {
                 let data = run("hyprctl", &["monitors", "-j"]).await?;
                 Self::hyprland(&serde_json::from_str(&data)?)
             }
+            #[cfg(target_os = "linux")]
+            Compositor::X11 => {
+                let desktop =
+                    tokio::task::spawn_blocking(move || super::x11::Desktop::open(&target))
+                        .await??;
+                let layout = &desktop.layout;
+                let b = layout.bounds;
+                println!(
+                    "[LINUX] X11 {}x{} at ({},{}) -> {}x{}",
+                    b.width, b.height, b.x, b.y, layout.screen.width, layout.screen.height
+                );
+                Ok(Self {
+                    offset: (b.x, b.y),
+                    dimensions: Arc::new(RwLock::new(b.size())),
+                    screen: layout.screen,
+                    x11: Some(desktop),
+                    ..Self::default_for(Compositor::X11)
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
             Compositor::X11 => {
                 tokio::task::spawn_blocking(move || Self::detect_xcap_sync(Compositor::X11))
                     .await
@@ -318,6 +346,8 @@ impl Monitor {
             xcap_target,
             #[cfg(target_os = "linux")]
             portal: None,
+            #[cfg(target_os = "linux")]
+            x11: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         })
     }
@@ -363,6 +393,8 @@ impl Monitor {
             xcap_target: None,
             #[cfg(target_os = "linux")]
             portal: None,
+            #[cfg(target_os = "linux")]
+            x11: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_GRIM)),
         })
     }
@@ -398,6 +430,20 @@ pub enum Capture {
 }
 
 impl Capture {
+    pub(crate) async fn layout_changed(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Self::Linux(monitor) = self
+            && let Some(desktop) = &monitor.x11
+        {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let desktop = desktop.clone();
+                tokio::task::spawn_blocking(move || desktop.check()).await??;
+            }
+        }
+        std::future::pending().await
+    }
+
     pub async fn jpeg(&self) -> Result<Vec<u8>> {
         let (data, format, screen, dimensions) = match self {
             #[cfg(test)]
@@ -424,7 +470,14 @@ impl Capture {
                     #[cfg(not(target_os = "linux"))]
                     bail!("Wayland portal capture is only supported on Linux");
                 }
-                Compositor::X11 | Compositor::Windows => return capture_xcap(monitor).await,
+                #[cfg(target_os = "linux")]
+                Compositor::X11 => {
+                    let desktop = monitor.x11.clone().context("No X11 layout")?;
+                    return tokio::task::spawn_blocking(move || desktop.jpeg()).await?;
+                }
+                #[cfg(not(target_os = "linux"))]
+                Compositor::X11 => return capture_xcap(monitor).await,
+                Compositor::Windows => return capture_xcap(monitor).await,
                 Compositor::GenericWayland => {
                     #[cfg(target_os = "linux")]
                     if let Some(portal) = &monitor.portal {

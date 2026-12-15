@@ -20,7 +20,7 @@ use crate::{
     backend::Backend,
     brand, demo,
     ink::Tone,
-    options::{BarTheme, Mode, Options},
+    options::{BarTheme, DisplayTarget, Mode, Options},
     protocol::{Screen, Trace},
     renderer::Renderer,
     session::{ConnectionState, ControlCommand, SessionEvent},
@@ -103,6 +103,7 @@ pub enum BarAction {
         mic: bool,
         overlay: bool,
         hyprland_bindings: bool,
+        display: Option<DisplayTarget>,
     },
     SendText(String),
     Disconnect,
@@ -111,6 +112,7 @@ pub enum BarAction {
     UpdatePrefs {
         overlay: bool,
         hyprland_bindings: bool,
+        display: Option<DisplayTarget>,
     },
     TestOverlay {
         overlay: bool,
@@ -122,8 +124,13 @@ pub enum BarAction {
 #[derive(Clone, Debug)]
 enum BarEvent {
     Session(SessionEvent),
-    WakeStatus { listening: bool, text: String },
+    WakeStatus {
+        listening: bool,
+        text: String,
+    },
     WakeError(String),
+    #[cfg(target_os = "linux")]
+    Displays(Vec<crate::backend::x11::Output>),
 }
 
 /// Pure, UI-independent state machine for the floating control bar.
@@ -142,6 +149,8 @@ pub struct BarState {
     pub log_open: bool,
     pub logs: VecDeque<LogEntry>,
     pub double_escape: DoubleEscape,
+    #[cfg(target_os = "linux")]
+    outputs: Vec<crate::backend::x11::Output>,
 }
 
 impl BarState {
@@ -170,7 +179,39 @@ impl BarState {
             log_open: false,
             logs: VecDeque::new(),
             double_escape: DoubleEscape::new(),
+            #[cfg(target_os = "linux")]
+            outputs: Vec::new(),
         }
+    }
+
+    fn preferences(&self) -> BarAction {
+        BarAction::UpdatePrefs {
+            overlay: self.overlay,
+            hyprland_bindings: self.hyprland_bindings,
+            display: self.base_opts.display.clone(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn select_display(&mut self, target: DisplayTarget) -> Option<BarAction> {
+        if self.is_active() || self.base_opts.display.clone().unwrap_or_default() == target {
+            return None;
+        }
+        self.base_opts.display = Some(target);
+        self.mark_stopped("Display selected. Previous preview cleared.", Tone::Info);
+        Some(self.preferences())
+    }
+
+    fn display_ready(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.base_opts.native_x11() {
+            return crate::backend::x11::Layout::resolve(
+                &self.outputs,
+                &self.base_opts.display.clone().unwrap_or_default(),
+            )
+            .is_ok();
+        }
+        true
     }
 
     pub fn wake_standby_status(&self) -> String {
@@ -244,7 +285,7 @@ impl BarState {
     }
 
     pub fn connect_action(&mut self) -> Option<BarAction> {
-        if self.is_active() {
+        if self.is_active() || self.base_opts.offline_preview || !self.display_ready() {
             return None;
         }
         let draft = self.prompt_draft.trim().to_owned();
@@ -263,6 +304,7 @@ impl BarState {
             mic: self.mic,
             overlay: self.overlay,
             hyprland_bindings: self.hyprland_bindings,
+            display: self.base_opts.display.clone(),
         })
     }
 
@@ -366,6 +408,24 @@ impl BarState {
     fn apply_bar_event(&mut self, event: BarEvent) {
         match event {
             BarEvent::Session(ev) => self.apply_event(ev),
+            #[cfg(target_os = "linux")]
+            BarEvent::Displays(outputs) => {
+                self.outputs = outputs;
+                if !self.is_active() {
+                    if self.connection == ConnectionState::Demo {
+                        self.mark_stopped(
+                            "Displays changed. Test the overlay again.",
+                            Tone::Warning,
+                        );
+                    }
+                    if let Err(err) = crate::backend::x11::Layout::resolve(
+                        &self.outputs,
+                        &self.base_opts.display.clone().unwrap_or_default(),
+                    ) {
+                        self.mark_stopped(&err.to_string(), Tone::Warning);
+                    }
+                }
+            }
             BarEvent::WakeStatus { listening, text } => {
                 self.wake_ready = listening;
                 if !self.is_active() {
@@ -547,7 +607,7 @@ fn start_session(
 
 fn spawn_driver(
     runtime: &Handle,
-    base_opts: Options,
+    mut base_opts: Options,
     trace: Trace,
     mut actions: mpsc::UnboundedReceiver<BarAction>,
     events: mpsc::UnboundedSender<BarEvent>,
@@ -560,6 +620,11 @@ fn spawn_driver(
         let mut wake: Option<WakeHandle> = None;
         let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<WakeEvent>();
         let (state_tx, mut state_rx) = mpsc::unbounded_channel::<ConnectionState>();
+        let mut refresh = tokio::time::interval(Duration::from_millis(1000));
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let watch_outputs = base_opts.native_x11();
+        #[cfg(target_os = "linux")]
+        let mut previous_outputs = None;
         let mut pref_overlay = !base_opts.no_overlay && base_opts.mode != Mode::Android;
         let mut pref_hyprland_bindings = base_opts.share_hyprland_bindings();
 
@@ -580,6 +645,21 @@ fn spawn_driver(
             }
 
             tokio::select! {
+                _ = refresh.tick(), if watch_outputs && active.is_none() => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let result = tokio::task::spawn_blocking(crate::backend::x11::outputs).await
+                            .map_err(anyhow::Error::from).and_then(|v| v).map_err(|e| format!("Display error: {e:#}"));
+                        if previous_outputs.as_ref() != Some(&result) {
+                            drop_preview(&mut preview).await;
+                            emit(&events, &repaint, BarEvent::Displays(result.clone().unwrap_or_default()));
+                            if let Err(msg) = &result {
+                                emit_session(&events, &repaint, SessionEvent::Log(msg.clone()));
+                            }
+                            previous_outputs = Some(result);
+                        }
+                    }
+                }
                 state = state_rx.recv() => {
                     if let Some(state) = state {
                         match state {
@@ -708,7 +788,10 @@ fn spawn_driver(
                             mic,
                             overlay,
                             hyprland_bindings,
+                            display,
                         } => {
+                            if base_opts.offline_preview { continue; }
+                            base_opts.display = display;
                             pref_overlay = overlay;
                             pref_hyprland_bindings = hyprland_bindings;
                             stop_active(&mut active).await;
@@ -761,6 +844,7 @@ fn spawn_driver(
                             );
                         }
                         BarAction::SetWakeWord(enabled) => {
+                            if base_opts.offline_preview { continue; }
                             if enabled {
                                 if wake.is_none() {
                                     let phase = if active.is_some() {
@@ -786,7 +870,14 @@ fn spawn_driver(
                         BarAction::UpdatePrefs {
                             overlay,
                             hyprland_bindings,
+                            display,
                         } => {
+                            if base_opts.display != display || !overlay {
+                                drop_preview(&mut preview).await;
+                                emit_session(&events, &repaint, SessionEvent::Cleared);
+                            }
+                            base_opts.display = display;
+                            base_opts.no_overlay = !overlay;
                             pref_overlay = overlay;
                             pref_hyprland_bindings = hyprland_bindings;
                         }
@@ -833,19 +924,10 @@ fn spawn_driver(
                                     .renderer
                                     .status("freefall Overlay Test — click right through", Tone::Info)
                                     .await;
-                                let mut ok = true;
-                                for cmd in demo::sample_overlay_commands(p.screen) {
-                                    if let Err(e) = p.renderer.apply(&cmd).await {
-                                        emit_session(
-                                            &events,
-                                            &repaint,
-                                            SessionEvent::Log(format!("Test overlay error: {e:#}")),
-                                        );
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                                if ok {
+                                if let Err(e) = p.renderer.test_overlay(p.screen).await {
+                                    emit_session(&events, &repaint, SessionEvent::Log(format!("Test overlay error: {e:#}")));
+                                    drop_preview(&mut preview).await;
+                                } else {
                                     emit_session(
                                         &events,
                                         &repaint,
@@ -924,6 +1006,88 @@ impl BarApp {
     fn drain_events(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             self.state.apply_bar_event(event);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn display_selector(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let current = self.state.base_opts.display.clone().unwrap_or_default();
+        let mut choice = current.clone();
+        let mut saved = None;
+        let outputs = &self.state.outputs;
+        let all = format!("All displays ({})", outputs.len());
+        let selected = match &current {
+            DisplayTarget::Primary => "Primary".to_owned(),
+            DisplayTarget::All => all.clone(),
+            DisplayTarget::Output(name) => outputs
+                .iter()
+                .find(|o| o.name == *name)
+                .map(|o| o.label())
+                .unwrap_or_else(|| format!("{name} · unavailable")),
+        };
+        let idle = !self.state.is_active();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Display").size(12.0).color(p.muted));
+            ui.add_enabled_ui(idle, |ui| {
+                egui::ComboBox::from_id_salt("display_selector")
+                    .width(266.0)
+                    .height(112.0)
+                    .truncate()
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.selectable_value(&mut choice, DisplayTarget::Primary, "Primary");
+                        ui.selectable_value(&mut choice, DisplayTarget::All, all);
+                        for output in outputs {
+                            ui.selectable_value(
+                                &mut choice,
+                                DisplayTarget::Output(output.name.clone()),
+                                output.label(),
+                            );
+                        }
+                    });
+            });
+            let layout = crate::backend::x11::Layout::resolve(outputs, &choice);
+            let save = action_button(
+                ui,
+                &p,
+                "Save default",
+                p.secondary_tint(),
+                idle && layout.is_ok(),
+                ButtonSpec::CHIP,
+            );
+            if save
+                .on_hover_text("Remember this display selection for future launches")
+                .clicked()
+            {
+                let (text, tone) = match choice.save() {
+                    Ok(()) => (format!("Saved display preference: {choice}"), Tone::Info),
+                    Err(e) => (
+                        format!("Could not save display preference: {e:#}"),
+                        Tone::Error,
+                    ),
+                };
+                saved = Some(SessionEvent::Status { text, tone });
+            }
+            if let Ok(layout) = layout {
+                ui.label(
+                    RichText::new(format!(
+                        "{} × {} video",
+                        layout.screen.width, layout.screen.height
+                    ))
+                    .size(11.5)
+                    .color(p.muted),
+                );
+            } else {
+                ui.label(RichText::new("Select a display").size(11.5).color(p.amber));
+            }
+        });
+        if let Some(event) = saved {
+            self.state.apply_event(event);
+        }
+        if let Some(action) = self.state.select_display(choice) {
+            self.dispatch(action);
         }
     }
 
@@ -1317,7 +1481,12 @@ fn action_button(
     button(ui, label, tint, Lead::None, enabled, spec)
 }
 
-fn session_button(ui: &mut egui::Ui, p: &Palette, state: ConnectionState) -> egui::Response {
+fn session_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    state: ConnectionState,
+    enabled: bool,
+) -> egui::Response {
     let (label, tint, lead, hint) = match state {
         ConnectionState::Disconnected => (
             "Connect",
@@ -1344,7 +1513,8 @@ fn session_button(ui: &mut egui::Ui, p: &Palette, state: ConnectionState) -> egu
             "Stop the local overlay preview",
         ),
     };
-    button(ui, label, tint, lead, true, ButtonSpec::ACTION).on_hover_text(hint)
+    let tint = if enabled { tint } else { p.disabled(tint) };
+    button(ui, label, tint, lead, enabled, ButtonSpec::ACTION).on_hover_text(hint)
 }
 
 fn configure_visuals(ctx: &egui::Context, p: &Palette) {
@@ -1398,6 +1568,8 @@ impl eframe::App for BarApp {
         let ctx = ui.ctx().clone();
         let p = self.palette;
         self.drain_events();
+        let offline = self.state.base_opts.offline_preview;
+        let ready = self.state.display_ready();
 
         let now = Instant::now();
         if ctx.input(|i| i.key_pressed(Key::Escape))
@@ -1439,7 +1611,8 @@ impl eframe::App for BarApp {
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
 
-                        let session = session_button(ui, &p, self.state.connection);
+                        let session = session_button(ui, &p, self.state.connection,
+                            self.state.connection != ConnectionState::Disconnected || (!offline && ready));
                         // A double-click on Stop must not start a new session.
                         let repeated_start = self.state.connection == ConnectionState::Disconnected
                             && (session.double_clicked() || session.triple_clicked());
@@ -1461,9 +1634,14 @@ impl eframe::App for BarApp {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
 
+                #[cfg(target_os = "linux")]
+                if self.state.base_opts.native_x11() {
+                    self.display_selector(ui);
+                }
+
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let can_send = !self.state.prompt_draft.trim().is_empty();
+                        let can_send = !offline && ready && !self.state.prompt_draft.trim().is_empty();
                         let send = action_button(
                             ui,
                             &p,
@@ -1477,7 +1655,7 @@ impl eframe::App for BarApp {
                             TextEdit::singleline(&mut self.state.prompt_draft)
                                 .font(FontId::proportional(14.0))
                                 .hint_text(
-                                    RichText::new("Ask Skydive… (Enter to connect or send)")
+                                    RichText::new(if offline { "Offline test · sharing and audio disabled" } else { "Ask Skydive… (Enter to connect or send)" })
                                         .color(p.faint),
                                 )
                                 .margin(Margin::symmetric(10, 7)),
@@ -1503,7 +1681,7 @@ impl eframe::App for BarApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    toggle_chip(ui, &p, &mut self.state.mic, "Mic", !session_running, false)
+                    toggle_chip(ui, &p, &mut self.state.mic, "Mic", !session_running && !offline, false)
                         .on_hover_text("Stream microphone (applies on next Connect)");
 
                     let mut wake_selected = self.state.wake_word;
@@ -1512,7 +1690,7 @@ impl eframe::App for BarApp {
                         &p,
                         &mut wake_selected,
                         "Wake",
-                        true,
+                        !offline,
                         self.state.wake_word && !self.state.wake_ready,
                     )
                     .on_hover_text(&wake_hint);
@@ -1537,10 +1715,7 @@ impl eframe::App for BarApp {
                         "Click-through desktop ink overlay"
                     });
                     if overlay_btn.clicked() {
-                        self.dispatch(BarAction::UpdatePrefs {
-                            overlay: self.state.overlay,
-                            hyprland_bindings: self.state.hyprland_bindings,
-                        });
+                        self.dispatch(self.state.preferences());
                     }
 
                     if self.state.base_opts.mode == Mode::Linux
@@ -1559,10 +1734,7 @@ impl eframe::App for BarApp {
                             "Share described Hyprland Super shortcuts in session context (applies on next Connect)",
                         );
                         if shortcuts_btn.clicked() {
-                            self.dispatch(BarAction::UpdatePrefs {
-                                overlay: self.state.overlay,
-                                hyprland_bindings: self.state.hyprland_bindings,
-                            });
+                            self.dispatch(self.state.preferences());
                         }
                     }
 
@@ -1584,7 +1756,7 @@ impl eframe::App for BarApp {
                             &p,
                             "Test overlay",
                             p.accent_tint(),
-                            self.state.overlay,
+                            self.state.overlay && ready,
                             ButtonSpec::CHIP,
                         );
                         if test
@@ -1839,6 +2011,7 @@ mod tests {
                 mic: false,
                 overlay: true,
                 hyprland_bindings: true,
+                display: None,
             })
         );
         assert!(state.prompt_draft.is_empty());

@@ -153,10 +153,8 @@ mod linux {
                 return;
             };
             match event {
-                zxdg_output_v1::Event::Name { name } => {
-                    if info.name.is_none() {
-                        info.name = Some(name);
-                    }
+                zxdg_output_v1::Event::Name { name } if info.name.is_none() => {
+                    info.name = Some(name);
                 }
                 zxdg_output_v1::Event::LogicalPosition { x, y } => {
                     info.logical_pos = Some((x, y));

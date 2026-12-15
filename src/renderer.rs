@@ -21,9 +21,35 @@ pub(crate) enum Request {
 }
 
 #[derive(Clone)]
-pub struct Renderer(mpsc::Sender<Request>);
+pub struct Renderer {
+    send: mpsc::Sender<Request>,
+    #[cfg(target_os = "linux")]
+    desktop: Option<std::sync::Arc<crate::backend::x11::Desktop>>,
+}
 
 impl Renderer {
+    fn new(send: mpsc::Sender<Request>) -> Self {
+        Self {
+            send,
+            #[cfg(target_os = "linux")]
+            desktop: None,
+        }
+    }
+
+    pub(crate) async fn test_overlay(&self, screen: Screen) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(desktop) = &self.desktop {
+            // Commit the complete test to the X server in one redraw.
+            let batch = crate::demo::display_samples(&desktop.layout);
+            self.apply(&Value::Array(batch)).await?;
+            return Ok(());
+        }
+        for cmd in crate::demo::sample_overlay_commands(screen) {
+            self.apply(&cmd).await?;
+        }
+        Ok(())
+    }
+
     pub fn sandbox(demo: bool) -> Result<Self> {
         let (send, mut requests) = mpsc::channel(8);
         thread::Builder::new()
@@ -49,20 +75,24 @@ impl Renderer {
                     }
                 }
             })?;
-        Ok(Self(send))
+        Ok(Self::new(send))
     }
 
     #[cfg(target_os = "linux")]
-    pub async fn x11(screen: Screen, offset: (i32, i32), size: (u32, u32)) -> Result<Self> {
+    pub(crate) async fn x11(
+        snapshot: std::sync::Arc<crate::backend::x11::Desktop>,
+    ) -> Result<Self> {
         use crate::{ink::Ink, x11_overlay::X11Overlay};
-        use tiny_skia::Pixmap;
+        let desktop = snapshot.clone();
+        let bounds = desktop.layout.bounds;
+        let screen = desktop.layout.screen;
 
         let (send, mut requests) = mpsc::channel(8);
         let (started, ready) = oneshot::channel();
         thread::Builder::new()
             .name("x11-overlay".into())
             .spawn(move || {
-                let mut overlay = match X11Overlay::open(offset, size) {
+                let mut overlay = match X11Overlay::open((bounds.x, bounds.y), bounds.size()) {
                     Ok(overlay) => overlay,
                     Err(e) => {
                         let _ = started.send(Err(e));
@@ -74,15 +104,19 @@ impl Renderer {
                 }
                 let mut ink = Ink::new(screen.width, screen.height);
                 let redraw = |overlay: &mut X11Overlay, ink: &Ink| -> Result<()> {
-                    let mut pixels =
-                        Pixmap::new(size.0, size.1).context("Cannot allocate X11 ink buffer")?;
-                    ink.paint(&mut pixels, size.0 as i32, size.1 as i32)?;
+                    desktop.check()?;
+                    let mut pixels = desktop.layout.paint(ink)?;
+                    desktop.check()?;
                     overlay.present(pixels.data_mut())
                 };
                 while let Some(request) = requests.blocking_recv() {
                     match request {
                         Request::Apply(cmd, reply) => {
-                            let result = ink.apply(&cmd).and_then(|_| redraw(&mut overlay, &ink));
+                            let result = match &cmd {
+                                Value::Array(batch) => batch.iter().try_for_each(|c| ink.apply(c)),
+                                _ => ink.apply(&cmd),
+                            }
+                            .and_then(|_| redraw(&mut overlay, &ink));
                             let _ = reply.send(result.map(|()| 0));
                         }
                         Request::Status(text, tone, reply) => {
@@ -103,7 +137,10 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("X11 overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(Self {
+            send,
+            desktop: Some(snapshot),
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -130,7 +167,7 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("Overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(Self::new(send))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -162,7 +199,7 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("GNOME overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(Self::new(send))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -198,7 +235,7 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("Windows overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(Self::new(send))
     }
 
     #[cfg(not(windows))]
@@ -216,7 +253,7 @@ impl Renderer {
     ) -> Result<T> {
         timeout(Duration::from_secs(3), async {
             let (reply, wait) = oneshot::channel();
-            if self.0.send(message(reply)).await.is_err() {
+            if self.send.send(message(reply)).await.is_err() {
                 bail!("Renderer unavailable");
             }
             wait.await.context("Renderer closed")?

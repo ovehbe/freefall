@@ -491,6 +491,16 @@ impl Ink {
     }
 
     pub fn paint(&self, pixmap: &mut Pixmap, width: i32, height: i32) -> Result<()> {
+        self.paint_with_status(pixmap, width, height, (0, 0, width))
+    }
+
+    pub(crate) fn paint_with_status(
+        &self,
+        pixmap: &mut Pixmap,
+        width: i32,
+        height: i32,
+        (left, top, visible_width): (i32, i32, i32),
+    ) -> Result<()> {
         let sx = f32::from(width as u16) / self.width as f32;
         let sy = f32::from(height as u16) / self.height as f32;
         let scale = Transform::from_scale(sx, sy);
@@ -506,11 +516,11 @@ impl Ink {
             pixmap.draw_pixmap(0, 0, ink.as_ref(), &paint, scale, None);
         }
         if let Some((text, tone)) = &self.status {
-            let mut block = TextBlock::new(text, 20.0, width - 64)?;
+            let mut block = TextBlock::new(text, 20.0, visible_width - 64)?;
             let w = (block.width + 44) as f32;
             let h = (block.height + 24) as f32;
-            let x = (width as f32 - w) / 2.0;
-            let y = 22.0f32;
+            let x = left as f32 + (visible_width as f32 - w) / 2.0;
+            let y = top as f32 + 22.0;
             if let Some(pill) = rounded_rect_path(x, y, w, h, (h / 2.0).min(24.0)) {
                 let fill = Color(0.08, 0.11, 0.16, 0.90).paint();
                 pixmap.fill_path(&pill, &fill, FillRule::Winding, Transform::identity(), None);
