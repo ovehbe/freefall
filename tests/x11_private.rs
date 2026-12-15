@@ -43,6 +43,24 @@ fn private_x11_capture_input_and_layout_change() -> Result<()> {
         .block_on(exercise())
 }
 
+async fn safety_event(
+    peer: &session::Peer,
+    observer: &mut tokio::sync::mpsc::UnboundedReceiver<session::SessionEvent>,
+    event: serde_json::Value,
+    expected: &str,
+) -> Result<()> {
+    peer.incoming
+        .send(json!({"kind":"dc_recv","raw":event.to_string()}))
+        .await?;
+    while let Some(event) = observer.recv().await {
+        if let session::SessionEvent::Status { text, .. } = event {
+            assert_eq!(text, expected);
+            return Ok(());
+        }
+    }
+    anyhow::bail!("Missing safety status")
+}
+
 async fn exercise() -> Result<()> {
     let (conn, index) = x11rb::connect(None)?;
     let screen = &conn.setup().roots[index];
@@ -228,6 +246,82 @@ async fn exercise() -> Result<()> {
         assert!(shape.rectangles.is_empty());
         assert_eq!(conn.get_input_focus()?.reply()?.focus, id);
     }
+    // Exercise the same wire events as a live session, without credentials.
+    let read_caption = || -> Result<Vec<u8>> {
+        let captions = replies()?;
+        assert_eq!(captions.len(), 1);
+        assert_eq!(conn.get_input_focus()?.reply()?.focus, id);
+        let shape = x11rb::protocol::shape::get_rectangles(
+            &conn,
+            captions[0],
+            x11rb::protocol::shape::SK::INPUT,
+        )?
+        .reply()?;
+        assert!(shape.rectangles.is_empty());
+        // The old status banner was centered just below the top edge.
+        let top = conn
+            .get_image(ImageFormat::Z_PIXMAP, root, 640, 36, 1, 1, u32::MAX)?
+            .reply()?;
+        assert_eq!(&top.data[..3], &[0xd0, 0x50, 0x20]);
+        let g = conn.get_geometry(captions[0])?.reply()?;
+        Ok(conn
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                root,
+                g.x,
+                g.y,
+                g.width,
+                g.height,
+                u32::MAX,
+            )?
+            .reply()?
+            .data)
+    };
+    let before = read_caption()?;
+    let trace = Trace::default();
+    let (session, events, peer) = session::pair(&opts, &trace);
+    let (tx, mut observer) = tokio::sync::mpsc::unbounded_channel();
+    let driver = async {
+        peer.incoming
+            .send(json!({"kind":"dc_recv","raw":json!({"type":"session.created"}).to_string()}))
+            .await?;
+        let start = json!({"type":"computer.safety.started"});
+        safety_event(&peer, &mut observer, start.clone(), "Safety check…").await?;
+        let checking = read_caption()?;
+        assert!(checking != before);
+        safety_event(
+            &peer,
+            &mut observer,
+            json!({"type":"computer.safety.finished","outcome":"allowed"}),
+            "",
+        )
+        .await?;
+        assert!(
+            read_caption()? == before,
+            "Successful check lost the original reply"
+        );
+        safety_event(&peer, &mut observer, start, "Safety check…").await?;
+        let denied = json!({
+            "type": "computer.safety.finished",
+            "outcome": "blocked",
+            "explanation": "Sample action requires review",
+        });
+        safety_event(
+            &peer,
+            &mut observer,
+            denied,
+            "Blocked: Sample action requires review",
+        )
+        .await?;
+        let blocked = read_caption()?;
+        assert!(blocked != checking && blocked != before);
+        peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(session.with_observer(tx).run(&mut live, events), driver)
+    })
+    .await??;
     live.execute(&json!({"type":"annotations.clear"})).await?;
     assert!(replies()?.is_empty());
     live.execute(
