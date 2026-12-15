@@ -1955,6 +1955,69 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selection_survives_preview_reconnect_and_disabled_ink() {
+        use crate::backend::x11::{Output, Rect};
+        let mut state = BarState::new(Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--bar",
+            "--no-overlay",
+        ]));
+        state.apply_bar_event(BarEvent::Displays(vec![Output {
+            name: "DP-1".into(),
+            primary: true,
+            id: 1,
+            rotation: 1,
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+            },
+        }]));
+        state.connection = ConnectionState::Demo;
+        let prefs = state.select_display(DisplayTarget::All);
+        assert!(matches!(
+            prefs,
+            Some(BarAction::UpdatePrefs {
+                display: Some(DisplayTarget::All),
+                overlay: false,
+                ..
+            })
+        ));
+        assert_eq!(state.connection, ConnectionState::Disconnected);
+        assert_eq!(
+            state.session_options(None).display,
+            Some(DisplayTarget::All)
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                state.connect_action(),
+                Some(BarAction::Connect {
+                    display: Some(DisplayTarget::All),
+                    ..
+                })
+            ));
+            assert!(state.select_display(DisplayTarget::Primary).is_none());
+            state.connection = ConnectionState::Connected;
+            assert!(state.select_display(DisplayTarget::Primary).is_none());
+            state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+        }
+        state.select_display(DisplayTarget::Output("DP-1".into()));
+        state.apply_bar_event(BarEvent::Displays(vec![]));
+        assert_eq!(
+            state.base_opts.display,
+            Some(DisplayTarget::Output("DP-1".into()))
+        );
+        assert!(state.status_line.contains("unavailable"));
+        state.base_opts.offline_preview = true;
+        state.prompt_draft = "must not start".into();
+        assert_eq!(state.submit_prompt(), None);
+    }
+
     #[test]
     fn double_escape_triggers_within_window_and_resets() {
         let mut detector = DoubleEscape::with_window(Duration::from_millis(800));

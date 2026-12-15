@@ -1,5 +1,7 @@
 //! One XRandR snapshot for capture, ink and input. Coordinates are root pixels,
 //! never toolkit points or xcap's rounded, DPI-adjusted monitor coordinates.
+#[cfg(test)]
+mod tests;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};

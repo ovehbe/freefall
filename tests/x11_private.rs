@@ -1,0 +1,182 @@
+#![cfg(target_os = "linux")]
+//! No host input. Start a disposable X server with its own cookie and empty home.
+use anyhow::{Result, ensure};
+use clap::Parser;
+use freefall::{backend::Backend, options::Options, protocol::Trace, session};
+use serde_json::json;
+use std::{env, process::Command, time::Duration};
+use x11rb::{
+    connection::Connection,
+    protocol::{Event, randr::ConnectionExt as _, xproto::*},
+};
+
+#[test]
+fn private_x11_capture_input_and_layout_change() -> Result<()> {
+    if env::var_os("FREEFALL_PRIVATE_X11").is_none() {
+        let dir = tempfile::tempdir()?;
+        let status = Command::new("xvfb-run")
+            .args(["-a", "-s", "-screen 0 1280x720x24 -nolisten tcp"])
+            .arg(env::current_exe()?)
+            .args([
+                "--exact",
+                "private_x11_capture_input_and_layout_change",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("XDG_SESSION_TYPE", "x11")
+            .env("FREEFALL_PRIVATE_X11", "1")
+            .status()?;
+        ensure!(status.success(), "Private X11 test failed: {status}");
+        return Ok(());
+    }
+    ensure!(
+        env::var("XAUTHORITY")?.contains("/xvfb-run.") && env::var("DISPLAY")?.starts_with(':'),
+        "Refusing to inject input outside xvfb-run"
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(exercise())
+}
+
+async fn exercise() -> Result<()> {
+    let (conn, index) = x11rb::connect(None)?;
+    let screen = &conn.setup().roots[index];
+    assert_eq!(
+        (screen.width_in_pixels, screen.height_in_pixels),
+        (1280, 720)
+    );
+    let root = screen.root;
+    let id = conn.generate_id()?;
+    let attrs = CreateWindowAux::new()
+        .background_pixel(0x2050d0)
+        .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE);
+    conn.create_window(
+        0,
+        id,
+        root,
+        0,
+        0,
+        1280,
+        720,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &attrs,
+    )?
+    .check()?;
+    conn.map_window(id)?.check()?;
+    let pointer = || conn.query_pointer(root).unwrap().reply().unwrap();
+    let held = || pointer().mask.contains(KeyButMask::BUTTON1);
+    let press_events = || -> Result<Vec<(u8, i16, i16)>> {
+        let mut presses = Vec::new();
+        while let Some(event) = conn.poll_for_event()? {
+            if let Event::ButtonPress(e) = event {
+                presses.push((e.detail, e.root_x, e.root_y));
+            }
+        }
+        Ok(presses)
+    };
+    let mut opts = Options::parse_from([
+        "freefall",
+        "--mode",
+        "linux",
+        "--display",
+        "all",
+        "--no-wake-word",
+        "--no-overlay",
+    ]);
+    let mut backend = Backend::open(&opts).await?;
+    assert!(!backend.screen.ink);
+    let pixels = image::load_from_memory(&backend.capture.jpeg().await?)?.into_rgb8();
+    assert_eq!(pixels.dimensions(), (1280, 720));
+    let p = pixels.get_pixel(620, 340);
+    assert!(p[2] > 200 && p[0] < 40 && (75..85).contains(&p[1]));
+    backend
+        .execute(&json!({"type":"computer.move","x":125,"y":130}))
+        .await?;
+    backend
+        .execute(&json!({"type":"computer.click","x":{"relative":20},"y":{"relative":-10}}))
+        .await?;
+    backend
+        .execute(&json!({"type":"computer.scroll","x":230,"y":345,"dy":-40}))
+        .await?;
+    assert_eq!(press_events()?, [(1, 145, 120), (5, 230, 345)]);
+    backend
+        .execute(&json!({"type":"computer.drag","from":{"x":200,"y":250},"to":{"x":500,"y":350}}))
+        .await?;
+    assert_eq!(press_events()?, [(1, 200, 250)]);
+    assert_eq!((pointer().root_x, pointer().root_y), (500, 350));
+    assert!(!held());
+    for cmd in [
+        json!({"type":"computer.drag","from":{"x":120,"y":110},"to":{"x":2000,"y":120}}),
+        json!({"type":"computer.click"}),
+        json!({"type":"computer.scroll","x":2000,"y":300,"dy":40}),
+    ] {
+        assert!(backend.execute(&cmd).await.is_err());
+    }
+    assert!(press_events()?.is_empty());
+    backend
+        .execute(&json!({"type":"computer.hold","button":"left","x":100,"y":110}))
+        .await?;
+    assert!(held());
+    assert!(
+        backend
+            .execute(&json!({"type":"computer.move","x":-1}))
+            .await
+            .is_err()
+    );
+    assert!(!held());
+    backend.reset().await;
+
+    opts.no_overlay = false;
+    let mut live = Backend::open(&opts).await?;
+    live.execute(
+        &json!({"type":"computer.ink","points":[[300,100],[600,100]],"size":12,"color":"red"}),
+    )
+    .await?;
+    let pixel = || {
+        conn.get_image(ImageFormat::Z_PIXMAP, root, 400, 100, 1, 1, u32::MAX)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .data
+    };
+    assert!(pixel()[2] > 200);
+    live.execute(&json!({"type":"computer.drag","from":{"x":200,"y":210}}))
+        .await?;
+    assert!(held());
+    let trace = Trace::default();
+    let (session, events, mut peer) = session::pair(&opts, &trace);
+    let change = async {
+        let Some(session::Packet::Frame(_, _delivery)) = peer.outgoing.recv().await else {
+            panic!("no frame")
+        };
+        // Change the primary marker while delivery is stalled. Even reverting
+        // the change must not make a stale backend valid again.
+        let output = conn.randr_get_monitors(root, true)?.reply()?.monitors[0].outputs[0];
+        conn.randr_set_output_primary(root, output)?.check()?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        anyhow::bail!("layout change was ignored")
+    };
+    let err = tokio::select! {
+        result=session.run(&mut live,events)=>result,
+        result=change=>result,
+    }
+    .unwrap_err();
+    live.reset().await;
+    assert!(err.to_string().contains("layout changed"), "{err:#}");
+    assert!(!held());
+    assert_eq!(&pixel()[..3], &[0xd0, 0x50, 0x20]);
+    conn.randr_set_output_primary(root, 0u32)?.check()?;
+    assert!(live.capture.jpeg().await.is_err());
+    assert!(
+        live.execute(&json!({"type":"computer.click","x":50,"y":60}))
+            .await
+            .is_err()
+    );
+    Ok(())
+}

@@ -347,6 +347,28 @@ mod tests {
     }
 
     #[test]
+    fn wide_desktop_jpeg_encodes_and_decodes_on_one_track() -> Result<()> {
+        use image::{Rgb, RgbImage, codecs::jpeg::JpegEncoder};
+        let source = RgbImage::from_fn(1846, 720, |x, y| {
+            if x < 405 || ((78..483).contains(&y) && x < 1126) {
+                Rgb([225u8; 3])
+            } else {
+                Rgb([0; 3])
+            }
+        });
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 80).encode_image(&source)?;
+        let bytes = encode_frame(&mut encoder()?, &jpeg)?;
+        let mut decoder = openh264::decoder::Decoder::new()?;
+        let picture = decoder.decode(&bytes)?.context("wide IDR frame missing")?;
+        assert_eq!(picture.dimensions(), (1846, 720));
+        let stride = picture.strides().0;
+        assert!(picture.y()[560 * stride + 120] > 180);
+        assert!(picture.y()[560 * stride + 1500] < 30);
+        Ok(())
+    }
+
+    #[test]
     fn first_h264_frame_decodes_without_prior_state() -> Result<()> {
         let mut codec = encoder()?;
         let frame = YUVBuffer::from_rgb8_source(RgbSliceU8::new(&[128; 128 * 64 * 3], (128, 64)));

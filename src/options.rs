@@ -765,6 +765,29 @@ pub fn ydotool_socket() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn display_preferences_do_not_touch_the_strict_session_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("display");
+        let session = dir.path().join("session.json");
+        std::fs::write(&session, b"{}")?;
+        assert_eq!(
+            DisplayTarget::read_from(&path)?.unwrap_or_default(),
+            DisplayTarget::Primary
+        );
+        for name in ["all", "DP-1", "primary"] {
+            let target = name.parse::<DisplayTarget>()?;
+            target.write_to(&path)?;
+            assert_eq!(DisplayTarget::read_from(&path)?, Some(target));
+        }
+        assert_eq!(std::fs::read(&session)?, b"{}");
+        let mut opts = Options::parse_from(["freefall", "--display", "all"]);
+        assert!(opts.prepare_display().is_err());
+        assert!(Options::try_parse_from(["freefall", "--display", ""]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn session_file_supplies_context_and_hyprland_binding_override() -> Result<()> {
         let dir = tempfile::tempdir()?;
