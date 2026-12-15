@@ -19,7 +19,7 @@ use crate::{
     options::{Options, Transport},
     protocol::{self, Screen, Trace},
     readback::Readback,
-    renderer::Renderer,
+    renderer::{Renderer, StatusKind},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,27 +275,19 @@ impl Session<'_> {
                         tone: Tone::Info,
                     });
                 }
-                "computer.safety.started" => {
-                    backend.status("Safety check…", Tone::Warning).await;
-                    self.notify(SessionEvent::Status {
-                        text: "Safety check…".into(),
-                        tone: Tone::Warning,
-                    });
-                }
-                "computer.safety.finished" if event["outcome"] == "blocked" => {
-                    let why = event["explanation"].as_str().unwrap_or("Action blocked");
-                    let text = format!("Blocked: {why}");
-                    backend.status(&text, Tone::Error).await;
+                "computer.safety.started" | "computer.safety.finished" => {
+                    let (kind, text) = if event["type"] == "computer.safety.started" {
+                        (StatusKind::SafetyCheck, "Safety check…".to_owned())
+                    } else if event["outcome"] == "blocked" {
+                        let why = event["explanation"].as_str().unwrap_or("Action blocked");
+                        (StatusKind::SafetyBlocked, format!("Blocked: {why}"))
+                    } else {
+                        (StatusKind::SafetyFinished, String::new())
+                    };
+                    backend.display_status(&text, kind).await;
                     self.notify(SessionEvent::Status {
                         text,
-                        tone: Tone::Error,
-                    });
-                }
-                "computer.safety.finished" => {
-                    backend.status("", Tone::Info).await;
-                    self.notify(SessionEvent::Status {
-                        text: String::new(),
-                        tone: Tone::Info,
+                        tone: kind.tone(),
                     });
                 }
                 "annotations.clear" if backend.screen.ink => {

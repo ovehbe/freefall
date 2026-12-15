@@ -13,9 +13,30 @@ use tokio::{
 
 use crate::{ink::Tone, overlay::OutputTarget, protocol::Screen, sandbox::Sandbox};
 
+/// Keep safety events distinct from labels and confirmation prompts even when
+/// they have the same tone or an empty message.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StatusKind {
+    Message(Tone),
+    SafetyCheck,
+    SafetyBlocked,
+    SafetyFinished,
+}
+
+impl StatusKind {
+    pub fn tone(self) -> Tone {
+        match self {
+            Self::Message(tone) => tone,
+            Self::SafetyCheck => Tone::Warning,
+            Self::SafetyBlocked => Tone::Error,
+            Self::SafetyFinished => Tone::Info,
+        }
+    }
+}
+
 pub(crate) enum Request {
     Apply(Value, oneshot::Sender<Result<u8>>),
-    Status(String, Tone, oneshot::Sender<Result<()>>),
+    Status(String, StatusKind, oneshot::Sender<Result<()>>),
     Reset(oneshot::Sender<Result<()>>),
     Frame(oneshot::Sender<Result<Vec<u8>>>),
 }
@@ -64,8 +85,8 @@ impl Renderer {
                         Request::Frame(reply) => {
                             let _ = reply.send(sandbox.frame());
                         }
-                        Request::Status(text, tone, reply) => {
-                            sandbox.ink.set_status(text, tone);
+                        Request::Status(text, kind, reply) => {
+                            sandbox.ink.set_status(text, kind.tone());
                             let _ = reply.send(Ok(()));
                         }
                         Request::Reset(reply) => {
@@ -178,9 +199,22 @@ impl Renderer {
                             })();
                             let _ = reply.send(result.map(|()| 0));
                         }
-                        Request::Status(text, tone, reply) => {
-                            ink.set_status(text, tone);
-                            let _ = reply.send(redraw(&mut overlay, &ink));
+                        Request::Status(text, kind, reply) => {
+                            let result = match (&mut replies, kind) {
+                                (
+                                    Some(bubble),
+                                    StatusKind::SafetyCheck
+                                    | StatusKind::SafetyBlocked
+                                    | StatusKind::SafetyFinished,
+                                ) => desktop.check().and_then(|_| {
+                                    bubble.safety(&desktop.layout, desktop.pointer()?, kind, text)
+                                }),
+                                _ => {
+                                    ink.set_status(text, kind.tone());
+                                    redraw(&mut overlay, &ink)
+                                }
+                            };
+                            let _ = reply.send(result);
                         }
                         Request::Reset(reply) => {
                             ink.reset();
@@ -330,7 +364,11 @@ impl Renderer {
     }
 
     pub async fn status(&self, text: &str, tone: Tone) -> Result<()> {
-        self.request(|reply| Request::Status(text.to_owned(), tone, reply))
+        self.display_status(text, StatusKind::Message(tone)).await
+    }
+
+    pub(crate) async fn display_status(&self, text: &str, kind: StatusKind) -> Result<()> {
+        self.request(|reply| Request::Status(text.to_owned(), kind, reply))
             .await
     }
 

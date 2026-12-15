@@ -22,6 +22,7 @@ use crate::{
     brand,
     ink::{Color, TextBlock, rounded_rect_path},
     options::default_config_dir,
+    renderer::StatusKind,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,19 +200,38 @@ fn fit(text: &str, size: u8, width: i32, height: i32) -> Result<TextBlock> {
     Ok(best)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Badge {
+    Reply(&'static str),
+    Checking,
+    Blocked,
+}
+
+impl Badge {
+    fn style(self) -> (&'static str, Color) {
+        match self {
+            Self::Reply(name) => (name, Color(0.03, 0.57, 0.87, 1.)),
+            Self::Checking => ("Skydive", Color(0.91, 0.59, 0.05, 1.)),
+            Self::Blocked => ("Safety", Color(0.88, 0.18, 0.27, 1.)),
+        }
+    }
+}
+
 struct Card {
     message: TextBlock,
     status: TextBlock,
+    dot: Color,
     mark: Pixmap,
     size: (i32, i32),
 }
 
 impl Card {
-    fn new(text: &str, badge: &str, font: u8, rect: Rect) -> Result<Self> {
+    fn new(text: &str, badge: Badge, font: u8, rect: Rect) -> Result<Self> {
         let (w, h) = (WIDTH.min(rect.width as i32), HEIGHT.min(rect.height as i32));
         ensure!(w >= 120 && h >= 160, "Display too small for a reply");
         let message = fit(text, font, w - 52, h - 130)?;
-        let status = TextBlock::with_weight(badge, 12.0, 84, Weight::BOLD)?;
+        let (name, dot) = badge.style();
+        let status = TextBlock::with_weight(name, 12.0, 84, Weight::BOLD)?;
         let mark = image::load_from_memory(brand::ICON)?
             .resize_exact(28, 28, image::imageops::FilterType::Lanczos3)
             .into_rgba8();
@@ -230,6 +250,7 @@ impl Card {
         Ok(Self {
             message,
             status,
+            dot,
             mark,
             size,
         })
@@ -260,12 +281,7 @@ impl Card {
             let sw = self.status.width + 31;
             let sx = x - sw / 2;
             surface(&mut image, (sx, y + 17, sw, 22), 11., white);
-            pill(
-                &mut image,
-                (sx + 9, y + 25, 6, 6),
-                3.,
-                Color(0.03, 0.57, 0.87, 1.),
-            );
+            pill(&mut image, (sx + 9, y + 25, 6, 6), 3., self.dot);
             self.status.draw(&mut image, sx + 20, y + 20, dark);
             let bw = self.message.width + 32;
             let bh = self.message.height + 20;
@@ -296,7 +312,7 @@ struct View {
 }
 
 impl View {
-    fn open(mut card: Card, pos: Position) -> Result<Self> {
+    fn open(mut card: Card, pos: Position, expanded: bool) -> Result<Self> {
         let mut overlay = X11Overlay::open(pos.origin, (card.size.0 as u32, card.size.1 as u32))?;
         let c = &overlay.conn;
         let root = c.query_tree(overlay.window)?.reply()?.root;
@@ -346,14 +362,14 @@ impl View {
             b"\0freefall-bar\0",
         )?
         .check()?;
-        overlay.present(card.paint(pos, true)?.data_mut())?;
+        overlay.present(card.paint(pos, expanded)?.data_mut())?;
         overlay.conn.map_window(handle)?.check()?;
         Ok(Self {
             overlay,
             handle,
             card,
             pos,
-            expanded: true,
+            expanded,
             hovered: false,
             drag: None,
         })
@@ -391,16 +407,51 @@ impl View {
     }
 }
 
+struct Caption {
+    text: String,
+    badge: Badge,
+    pointer: (i32, i32),
+    hide_at: Instant,
+    folded: bool,
+}
+
+impl Caption {
+    fn new(text: String, badge: Badge, pointer: (i32, i32)) -> Self {
+        let mut caption = Self {
+            text,
+            badge,
+            pointer,
+            hide_at: Instant::now(),
+            folded: false,
+        };
+        caption.reveal();
+        caption
+    }
+
+    fn reveal(&mut self) {
+        self.folded = false;
+        self.hide_at = Instant::now()
+            + Duration::from_secs((self.text.chars().count() as u64 / 12 + 4).clamp(8, 30));
+    }
+
+    fn expanded(&self, auto_hide: bool, interacting: bool) -> bool {
+        !self.folded
+            && (!auto_hide
+                || self.badge == Badge::Checking
+                || interacting
+                || Instant::now() < self.hide_at)
+    }
+}
+
 pub(crate) struct Replies {
     settings: watch::Sender<Preferences>,
     prefs: Preferences,
     view: Option<View>,
-    text: String,
     mic: bool,
-    preview: bool,
-    pointer: (i32, i32),
-    hide_at: Instant,
-    folded: bool,
+    // A safety check temporarily takes precedence. Keep the reply's own
+    // monitor, fold state and reading timer independent of the notice.
+    reply: Option<Caption>,
+    notice: Option<Caption>,
 }
 
 impl Replies {
@@ -410,28 +461,20 @@ impl Replies {
             settings,
             prefs,
             view: None,
-            text: String::new(),
             mic,
-            preview: false,
-            pointer: (0, 0),
-            hide_at: Instant::now(),
-            folded: false,
+            reply: None,
+            notice: None,
         }
     }
 
     pub fn clear(&mut self) {
         self.view = None;
-        self.text.clear();
+        self.reply = None;
+        self.notice = None;
     }
 
     pub fn active(&self) -> bool {
-        !self.text.is_empty()
-    }
-
-    fn reveal(&mut self) {
-        self.folded = false;
-        self.hide_at = Instant::now()
-            + Duration::from_secs((self.text.chars().count() as u64 / 12 + 4).clamp(8, 30));
+        self.reply.is_some() || self.notice.is_some()
     }
 
     pub fn show(
@@ -445,51 +488,82 @@ impl Replies {
             !text.trim().is_empty() && text.len() <= 65536 && !text.contains('\0'),
             "Invalid reply text"
         );
-        self.clear();
-        self.text = text.trim().to_owned();
-        self.preview = preview;
-        self.pointer = pointer;
-        self.reveal();
+        let badge = if preview {
+            "Preview"
+        } else if self.mic {
+            "Listening"
+        } else {
+            "Skydive"
+        };
+        self.reply = Some(Caption::new(
+            text.trim().to_owned(),
+            Badge::Reply(badge),
+            pointer,
+        ));
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.badge == Badge::Checking)
+        {
+            return Ok(());
+        }
+        self.notice = None;
+        self.view = None;
         self.tick(layout)
     }
 
-    fn place(&mut self, layout: &Layout, point: (i32, i32)) {
+    pub fn safety(
+        &mut self,
+        layout: &Layout,
+        pointer: (i32, i32),
+        kind: StatusKind,
+        text: String,
+    ) -> Result<()> {
+        self.notice = match kind {
+            StatusKind::SafetyCheck => Some(Caption::new(text, Badge::Checking, pointer)),
+            StatusKind::SafetyBlocked => {
+                // Keep the explanation on the same output as the check.
+                let anchor = self.notice.as_ref().map_or(pointer, |n| n.pointer);
+                Some(Caption::new(text, Badge::Blocked, anchor))
+            }
+            StatusKind::SafetyFinished if self.notice.is_some() => None,
+            StatusKind::SafetyFinished | StatusKind::Message(_) => return Ok(()),
+        };
+        self.view = None;
+        self.tick(layout)
+    }
+
+    fn place(prefs: &mut Preferences, layout: &Layout, point: (i32, i32)) {
         let Some(output) = layout.regions.iter().find(|o| o.rect.contains(point)) else {
             return;
         };
         let rect = output.rect;
-        self.prefs.output = Some(output.name.clone());
-        self.prefs.placement = Placement::Custom(
+        prefs.output = Some(output.name.clone());
+        prefs.placement = Placement::Custom(
             ((point.0 - rect.x) * 1000 / rect.width as i32) as u16,
             ((point.1 - rect.y) * 1000 / rect.height as i32) as u16,
         );
     }
 
     pub fn tick(&mut self, layout: &Layout) -> Result<()> {
-        if !self.active() {
+        let Some(caption) = self.notice.as_mut().or(self.reply.as_mut()) else {
             return Ok(());
-        }
+        };
         let prefs = self.settings.borrow().clone();
         if self.view.as_ref().is_none_or(|v| v.drag.is_none()) && prefs != self.prefs {
             self.prefs = prefs;
             self.view = None;
-            self.reveal();
+            caption.reveal();
         }
         if !self.prefs.visible {
             return Ok(());
         }
         if self.view.is_none() {
-            let rect = self.prefs.target(layout, self.pointer).rect;
-            let badge = if self.preview {
-                "Preview"
-            } else if self.mic {
-                "Listening"
-            } else {
-                "Skydive"
-            };
-            let card = Card::new(&self.text, badge, self.prefs.size, rect)?;
+            let rect = self.prefs.target(layout, caption.pointer).rect;
+            let card = Card::new(&caption.text, caption.badge, self.prefs.size, rect)?;
             let pos = Position::new(rect, self.prefs.placement, card.size)?;
-            self.view = Some(View::open(card, pos)?);
+            let expanded = caption.expanded(self.prefs.auto_hide, false);
+            self.view = Some(View::open(card, pos, expanded)?);
             return Ok(());
         }
 
@@ -521,7 +595,7 @@ impl Replies {
                             drag_to = Some((cx + dx, cy + dy));
                             save = true;
                         } else {
-                            self.folded = v.expanded;
+                            caption.folded = v.expanded;
                             reveal = !v.expanded;
                         }
                     }
@@ -530,10 +604,10 @@ impl Replies {
             }
         }
         if reveal {
-            self.reveal();
+            caption.reveal();
         }
         if let Some(point) = drag_to {
-            self.place(layout, point);
+            Self::place(&mut self.prefs, layout, point);
         }
         if save {
             self.settings.send_replace(self.prefs.clone());
@@ -542,13 +616,9 @@ impl Replies {
             }
         }
         let v = self.view.as_mut().unwrap();
-        let rect = self.prefs.target(layout, self.pointer).rect;
+        let rect = self.prefs.target(layout, caption.pointer).rect;
         let pos = Position::new(rect, self.prefs.placement, v.card.size)?;
-        let expanded = !self.folded
-            && (!self.prefs.auto_hide
-                || v.hovered
-                || v.drag.is_some()
-                || Instant::now() < self.hide_at);
+        let expanded = caption.expanded(self.prefs.auto_hide, v.hovered || v.drag.is_some());
         v.update(pos, expanded)
     }
 }
@@ -557,6 +627,79 @@ impl Replies {
 mod tests {
     use super::*;
     use crate::options::DisplayTarget;
+
+    #[test]
+    fn safety_overlays_preserve_replies_and_respect_visibility() -> Result<()> {
+        let layout = Layout::resolve(
+            &[Output {
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                },
+                name: "screen".into(),
+                id: 1,
+                primary: true,
+                rotation: 1,
+            }],
+            &DisplayTarget::All,
+        )?;
+        // Hidden captions exercise the lifecycle without opening a host display.
+        let prefs = Preferences {
+            visible: false,
+            ..Default::default()
+        };
+        let mut bubbles = Replies::new(watch::channel(prefs).0, true);
+        let anchor = (620, 240);
+        bubbles.show(&layout, anchor, "Original reply", false)?;
+        bubbles.reply.as_mut().unwrap().folded = true;
+        bubbles.safety(
+            &layout,
+            (240, 90),
+            StatusKind::SafetyCheck,
+            "Safety check…".into(),
+        )?;
+        let notice = bubbles.notice.as_mut().unwrap();
+        notice.hide_at = Instant::now();
+        assert!(notice.expanded(true, false));
+        bubbles.safety(&layout, (0, 0), StatusKind::SafetyFinished, String::new())?;
+        let reply = bubbles.reply.as_ref().unwrap();
+        assert!(reply.folded);
+        assert_eq!(reply.pointer, anchor);
+        assert_eq!(reply.text, "Original reply");
+        assert!(bubbles.notice.is_none());
+        bubbles.safety(
+            &layout,
+            anchor,
+            StatusKind::SafetyCheck,
+            "Safety check…".into(),
+        )?;
+        bubbles.show(&layout, (480, 125), "Newer reply", false)?;
+        assert_eq!(bubbles.notice.as_ref().unwrap().badge, Badge::Checking);
+        bubbles.safety(
+            &layout,
+            (0, 0),
+            StatusKind::SafetyBlocked,
+            "Blocked: sample".into(),
+        )?;
+        let notice = bubbles.notice.as_ref().unwrap();
+        assert_eq!(notice.pointer, anchor);
+        assert_eq!(notice.badge, Badge::Blocked);
+        assert_eq!(bubbles.reply.as_ref().unwrap().text, "Newer reply");
+        bubbles.show(&layout, anchor, "Next reply", false)?;
+        assert!(bubbles.notice.is_none() && bubbles.view.is_none());
+        bubbles.safety(
+            &layout,
+            anchor,
+            StatusKind::SafetyCheck,
+            "Safety check…".into(),
+        )?;
+        bubbles.clear();
+        bubbles.safety(&layout, anchor, StatusKind::SafetyFinished, String::new())?;
+        assert!(!bubbles.active());
+        Ok(())
+    }
 
     #[test]
     fn captions_follow_one_selected_output_and_fit_including_dragged_corners() -> Result<()> {
@@ -593,7 +736,7 @@ mod tests {
         assert_eq!(prefs.target(&single, (0, 0)), &outputs[3]);
         for o in &outputs {
             for text in ["Yes, I can hear you", &"Günaydın, 世界! ".repeat(180)] {
-                let mut card = Card::new(text, "Listening", 23, o.rect)?;
+                let mut card = Card::new(text, Badge::Reply("Listening"), 23, o.rect)?;
                 assert!(card.size.0 <= WIDTH && card.size.1 <= HEIGHT);
                 for placement in [
                     Placement::Top,

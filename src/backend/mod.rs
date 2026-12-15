@@ -25,7 +25,7 @@ use crate::{
     options::{Mode, Options},
     overlay::OutputTarget,
     protocol::Screen,
-    renderer::Renderer,
+    renderer::{Renderer, StatusKind},
     sandbox,
 };
 use android::Android;
@@ -207,8 +207,12 @@ impl Backend {
     }
 
     pub async fn status(&self, text: &str, tone: Tone) {
+        self.display_status(text, StatusKind::Message(tone)).await;
+    }
+
+    pub(crate) async fn display_status(&self, text: &str, kind: StatusKind) {
         if let Some(renderer) = &self.renderer
-            && let Err(e) = renderer.status(text, tone).await
+            && let Err(e) = renderer.display_status(text, kind).await
         {
             eprintln!("[OVERLAY] Status failed: {e:#}");
         }
