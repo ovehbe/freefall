@@ -190,7 +190,7 @@ async fn probe_endpoint(http: &Client, creds: &Credentials, path: &str) -> Strin
     creds.redact(&summary)
 }
 
-pub async fn probe() -> Result<()> {
+pub async fn probe(opts: &Options) -> Result<()> {
     println!("=== freefall Probe (local diagnostics and account checks, no WebRTC session) ===");
 
     println!("[System & Display]");
@@ -364,9 +364,21 @@ pub async fn probe() -> Result<()> {
     }
 
     println!("[Account]");
-    let creds = match auth::resolve().await {
+    let creds = match auth::resolve_for(opts).await {
         Ok(creds) => creds,
         Err(e) => {
+            #[cfg(target_os = "linux")]
+            if !matches!(
+                crate::accounts::selected_credentials(opts.account.as_deref()),
+                Ok(None)
+            ) {
+                println!("  {:16}: {e}", "auth");
+                println!(
+                    "  {:16}: Choose a profile in Accounts and copy its sign-in command.",
+                    "hint"
+                );
+                return Ok(());
+            }
             let hint = format!(
                 "Run `freefall --login` or `codex login`, or set {}.",
                 auth::ENV_ACCESS_TOKEN
@@ -442,7 +454,7 @@ pub async fn signal(
     trace: &Trace,
     sdp: &str,
 ) -> Result<(StatusCode, String)> {
-    let creds = auth::resolve().await?;
+    let creds = auth::resolve_for(opts).await?;
     let http = creds.client()?;
     let session = screen.prepare_session(opts).await;
     trace.record("start", &json!({"mode":opts.mode, "transport":opts.transport(), "prompt":opts.prompt(), "ink":screen.ink}));
