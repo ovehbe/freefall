@@ -51,6 +51,8 @@ use crate::{
 };
 
 mod planner;
+#[cfg(target_os = "linux")]
+mod x11;
 
 pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
 pub const BAR_STATE_FILE_NAME: &str = "bar-state.json";
@@ -1229,6 +1231,8 @@ pub struct BarState {
     pub live_overlay: Option<bool>,
     pub hyprland_bindings: bool,
     pub monitors: Monitors,
+    #[cfg(target_os = "linux")]
+    outputs: Vec<crate::backend::x11::Output>,
     pub windows_monitors: Vec<WindowsMonitorInfo>,
     pub status_line: String,
     pub status_tone: Tone,
@@ -1291,6 +1295,8 @@ impl BarState {
             live_overlay: None,
             hyprland_bindings,
             monitors,
+            #[cfg(target_os = "linux")]
+            outputs: Vec::new(),
             windows_monitors: Vec::new(),
             status_line,
             status_tone: Tone::Info,
@@ -3390,6 +3396,10 @@ impl BarApp {
     ) -> Self {
         let palette = Palette::for_theme(opts.bar_theme());
         let mut state = BarState::new(opts);
+        #[cfg(target_os = "linux")]
+        if state.compositor == Compositor::X11 {
+            state.refresh_x11();
+        }
         state.audio_devices_loading = true;
         let _ = actions.send(BarAction::RefreshAudioDevices);
         if let Some(action) = state.initial_action() {
@@ -3647,7 +3657,11 @@ impl BarApp {
             && let Some(action) = self.state.submit_prompt()
         {
             self.dispatch(action);
-            input.request_focus();
+            if self.state.compositor == Compositor::X11 {
+                input.surrender_focus();
+            } else {
+                input.request_focus();
+            }
         }
         input
     }
@@ -4217,6 +4231,10 @@ impl BarApp {
             });
         });
 
+        #[cfg(target_os = "linux")]
+        if self.state.compositor == Compositor::X11 {
+            self.display_row(ui);
+        }
         if self.state.pane != Some(BarPane::Planner) {
             self.planner_controls(ui);
         }
@@ -4912,6 +4930,10 @@ impl BarApp {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 7.0);
                         match self.state.settings.tab {
                             SettingsTab::General => {
+                                #[cfg(target_os = "linux")]
+                                if self.state.compositor == Compositor::X11 {
+                                    self.reply_settings(ui);
+                                }
                                 self.settings_general_tab(
                                     ui,
                                     &p,
@@ -5188,7 +5210,16 @@ impl BarApp {
         });
 
         #[cfg(target_os = "linux")]
-        if !is_windows_mode {
+        if self.state.compositor == Compositor::X11 {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Default X11 display")
+                        .size(12.)
+                        .color(p.muted),
+                );
+                *save_immediate |= x11::selector(ui, &self.state.outputs, &mut s.monitors);
+            });
+        } else if !is_windows_mode {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Hyprland monitors").size(12.0).color(p.muted));
                 for (mode, label, hint) in [
@@ -7122,6 +7153,16 @@ fn load_png(png: &[u8]) -> Result<egui::ColorImage> {
 }
 
 pub fn run(opts: Options, runtime: Handle) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let opts = {
+        let mut opts = opts;
+        if detected_compositor(opts.mode) == Compositor::X11 {
+            opts.replies = Some(
+                tokio::sync::watch::channel(crate::x11_overlay::replies::Preferences::load()).0,
+            );
+        }
+        opts
+    };
     let mut instance_guard = if opts.allow_multiple {
         None
     } else {
