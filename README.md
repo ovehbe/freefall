@@ -72,6 +72,7 @@ nix run . -- --mode linux --bar
 freefall.exe --mode windows --bar
 ```
 
+- **Accounts** on Linux lets you keep separate Codex logins. Choose **Add account**, enter a name, and paste the copied sign-in command into a terminal. The button shows the selected name. [Manage accounts and choose your Codex CLI](X11.md#linux-accounts).
 - **Replies** on native X11 controls a floating, wrapped caption. Drag the Freefall logo to pin it, click it to fold the text, or hover to read it again. Right-click the title bar for **Keep on top** when your window manager supports it.
 - **Test overlay** works offline before connecting. On X11 it labels each selected display and previews the caption. `--mode linux --list-displays` lists connector names, pixel sizes and positions. `--display all`, `--display primary` or `--display DisplayPort-0` overrides a saved target for this launch.
 - **Connect** starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
@@ -262,7 +263,7 @@ Each action maps an exact name and short description to a fixed `argv` array. Wh
   ```sh
   freefall --probe
   ```
-- **Authentication (`--login`):** Signs in via Codex and verifies credentials. Signaling resolves tokens from `FREEFALL_ACCESS_TOKEN`, `$CODEX_HOME/auth.json` / `~/.codex/auth.json`, or a `codex app-server` fallback. Neither `freefall-rtc` nor the Chrome UI ever receives the OAuth token.
+- **Authentication** uses the system account by default. Freefall checks `FREEFALL_ACCESS_TOKEN`, the Codex login file (`$CODEX_HOME/auth.json` or `~/.codex/auth.json`), then `codex app-server`. On Linux, a named profile reads only its own Codex login file. `--login` uses the selected account. Pass `--account Work` or `--account system` for a single run. The media helper and Chrome UI do not receive profile credentials.
 - **Session traces (`--trace`):** Appends timestamped events, command results, and audio stats to a mode-`0600` JSONL file. Traces can contain prompts, labels, typed text, and session IDs—keep them private. See [docs/protocol.md](docs/protocol.md) for wire protocol and transport details.
 
 ---
