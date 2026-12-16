@@ -171,3 +171,86 @@ impl BarState {
         }
     }
 }
+
+/// The 0.2 fork stored the native X11 bar choices separately. Import them
+/// into the editor on first use. Only a user-initiated settings save writes
+/// config.toml. Never modify the old files or override a newer configuration.
+pub(super) fn read_legacy_settings(opts: &mut Options, dir: &std::path::Path) -> Result<()> {
+    if opts.session_config.is_some() || opts.loaded_config_path.is_some() || opts.demo {
+        return Ok(());
+    }
+    #[derive(serde::Deserialize)]
+    struct Controls {
+        mic: bool,
+        wake: bool,
+        overlay: bool,
+    }
+    let mut config = opts.loaded_config.clone();
+    let read = |name: &str| -> Result<Option<String>> {
+        match std::fs::read_to_string(dir.join(name)) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("Reading legacy settings in {name}")),
+        }
+    };
+    if let Some(value) = read("display")? {
+        config.monitors = Some(value.trim().parse()?);
+    }
+    if let Some(value) = read("bar.json")? {
+        let controls: Controls =
+            serde_json::from_str(&value).context("Invalid legacy X11 bar.json")?;
+        config.mic = Some(controls.mic);
+        config.overlay = Some(controls.overlay);
+        let mut wake = config.resolved_wake_config();
+        wake.enabled = controls.wake;
+        config.set_wake_config(&wake);
+    }
+    opts.apply_config(&config);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn legacy_x11_settings_yield_to_cli_and_new_config() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("freefall");
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join("display"), "all\n")?;
+        let controls = r#"{"mic":true,"wake":true,"overlay":true}"#;
+        std::fs::write(dir.join("bar.json"), controls)?;
+        let base = ["freefall", "--mode", "linux", "--bar"];
+        let mut opts = Options::parse_from(base);
+        opts.load_session_config_in(Some(root.path()))?;
+        read_legacy_settings(&mut opts, &dir)?;
+        assert!(opts.mic() && opts.wake_word_enabled() && opts.overlay());
+        assert_eq!(opts.monitors(), Monitors::All);
+        assert!(!dir.join("config.toml").exists());
+        let mut other = Options::parse_from(base.into_iter().chain([
+            "--no-mic",
+            "--no-wake-word",
+            "--no-overlay",
+            "--monitors",
+            "primary",
+        ]));
+        read_legacy_settings(&mut other, &dir)?;
+        assert!(!other.mic() && !other.wake_word_enabled() && !other.overlay());
+        assert_eq!(other.monitors(), Monitors::Primary);
+        let mut state = BarState::with_compositor(opts, Compositor::X11);
+        state.mic = false;
+        state.wake_word = false;
+        state.overlay = false;
+        state.monitors = Monitors::Primary;
+        state.save_bar_defaults().expect("save new defaults");
+        let mut next = Options::parse_from(base);
+        next.load_session_config_in(Some(root.path()))?;
+        read_legacy_settings(&mut next, &dir)?;
+        assert!(!next.mic() && !next.wake_word_enabled() && !next.overlay());
+        assert_eq!(next.monitors(), Monitors::Primary);
+        assert_eq!(std::fs::read_to_string(dir.join("bar.json"))?, controls);
+        Ok(())
+    }
+}

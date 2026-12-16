@@ -7157,6 +7157,9 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     let opts = {
         let mut opts = opts;
         if detected_compositor(opts.mode) == Compositor::X11 {
+            if let Some(dir) = crate::config::default_config_dir() {
+                x11::read_legacy_settings(&mut opts, &dir.join("freefall"))?;
+            }
             opts.replies = Some(
                 tokio::sync::watch::channel(crate::x11_overlay::replies::Preferences::load()).0,
             );
