@@ -1,6 +1,9 @@
 //! Native floating desktop control bar (`--bar`) driven by `eframe` / `egui`.
 //! Drives Freefall's native Rust WebRTC pipeline and desktop click-through overlay
 //! directly, without requiring Chrome.
+#[cfg(target_os = "linux")]
+mod accounts;
+
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -104,6 +107,8 @@ pub enum BarAction {
         hyprland_bindings: bool,
         display: Option<DisplayTarget>,
     },
+    #[cfg(target_os = "linux")]
+    SelectAccount(String),
     SendText(String),
     Disconnect,
     EmergencyStop,
@@ -507,6 +512,26 @@ fn start_session(
     session_opts.set_share_hyprland_bindings(hyprland_bindings);
     session_opts.set_prompt(prompt);
 
+    // Reject a missing profile before opening capture or audio, including
+    // wake-triggered connections. The session gets its own selection snapshot.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = crate::accounts::selected_credentials(session_opts.account.as_deref()) {
+        emit_session(
+            events,
+            repaint,
+            SessionEvent::Status {
+                text: e.to_string(),
+                tone: Tone::Warning,
+            },
+        );
+        emit_session(
+            events,
+            repaint,
+            SessionEvent::State(ConnectionState::Disconnected),
+        );
+        return None;
+    }
+
     #[cfg(not(windows))]
     if session_opts.mic && crate::options::executable("pacat").is_none() {
         emit_session(
@@ -812,6 +837,11 @@ fn spawn_driver(
                                 w.set_phase(WakePhase::Standby);
                             }
                         }
+                        #[cfg(target_os = "linux")]
+                        BarAction::SelectAccount(id) => {
+                            // An already-running session owns a clone of its options.
+                            base_opts.account = Some(id);
+                        }
                         BarAction::SendText(text) => {
                             if let Some(session) = &active
                                 && session
@@ -974,6 +1004,8 @@ struct BarApp {
     repaint: Arc<Mutex<Option<egui::Context>>>,
     requested_height: f32,
     #[cfg(target_os = "linux")]
+    accounts: Option<accounts::Panel>,
+    #[cfg(target_os = "linux")]
     reply_settings_open: bool,
     #[cfg(target_os = "linux")]
     keep_above: Option<bool>,
@@ -982,12 +1014,15 @@ struct BarApp {
 impl BarApp {
     fn new(
         opts: Options,
+        #[cfg(target_os = "linux")] accounts: Option<accounts::Panel>,
         wordmark: egui::TextureHandle,
         actions: mpsc::UnboundedSender<BarAction>,
         events: mpsc::UnboundedReceiver<BarEvent>,
         repaint: Arc<Mutex<Option<egui::Context>>>,
     ) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            accounts,
             #[cfg(target_os = "linux")]
             reply_settings_open: false,
             #[cfg(target_os = "linux")]
@@ -1653,6 +1688,12 @@ impl eframe::App for BarApp {
         self.drain_events();
         let offline = self.state.base_opts.offline_preview;
         let ready = self.state.display_ready();
+        let can_connect = !offline && ready;
+        #[cfg(target_os = "linux")]
+        let can_connect = self.accounts.as_mut().is_none_or(|a| {
+            a.poll(&ctx);
+            a.ready()
+        }) && can_connect;
         #[cfg(target_os = "linux")]
         if self.keep_above == Some(true) && ctx.cumulative_frame_nr() == 1 {
             // Some WMs ignore requests made before a client has been mapped.
@@ -1700,7 +1741,7 @@ impl eframe::App for BarApp {
                         }
 
                         let session = session_button(ui, &p, self.state.connection,
-                            self.state.connection != ConnectionState::Disconnected || (!offline && ready));
+                            self.state.connection != ConnectionState::Disconnected || can_connect);
                         // A double-click on Stop must not start a new session.
                         let repeated_start = self.state.connection == ConnectionState::Disconnected
                             && (session.double_clicked() || session.triple_clicked());
@@ -1711,15 +1752,24 @@ impl eframe::App for BarApp {
                             self.dispatch(action);
                         }
                         #[cfg(target_os = "linux")]
-                        if self.state.base_opts.replies.is_some() {
-                            let open = self.reply_settings_open;
-                            let settings = button(ui, "Replies", if open {p.accent_tint()} else {p.secondary_tint()}, Lead::Chevron {open},true,ButtonSpec::CHIP);
-                            let left = settings.rect.left();
-                            if settings.on_hover_text("Reply display, placement and text size").clicked() {
-                                self.reply_settings_open = !open;
+                        {
+                            let mut left = session.rect.left();
+                            if self.state.base_opts.replies.is_some() {
+                                let open = self.reply_settings_open;
+                                let settings = button(ui, "Replies", if open {p.accent_tint()} else {p.secondary_tint()}, Lead::Chevron {open},true,ButtonSpec::CHIP);
+                                left = settings.rect.left();
+                                if settings.on_hover_text("Reply display, placement and text size").clicked() {
+                                    self.reply_settings_open = !open;
+                                    if let Some(a) = &mut self.accounts { a.open = false; }
+                                }
                             }
-                            return left;
+                            if let Some(a) = &mut self.accounts {
+                                left = a.header(ui, p);
+                                if a.open { self.reply_settings_open = false; }
+                            }
+                            left
                         }
+                        #[cfg(not(target_os = "linux"))]
                         session.rect.left()
                     })
                     .inner
@@ -1743,7 +1793,7 @@ impl eframe::App for BarApp {
 
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let can_send = !offline && ready && !self.state.prompt_draft.trim().is_empty();
+                        let can_send = (can_connect || self.state.is_active()) && !self.state.prompt_draft.trim().is_empty();
                         let send = action_button(
                             ui,
                             &p,
@@ -1764,7 +1814,7 @@ impl eframe::App for BarApp {
                         );
                         let enter_pressed =
                             input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        if (enter_pressed || send.clicked())
+                        if can_send && (enter_pressed || send.clicked())
                             && let Some(action) = self.state.submit_prompt()
                         {
                             self.dispatch(action);
@@ -1879,6 +1929,15 @@ impl eframe::App for BarApp {
                 #[cfg(target_os = "linux")]
                 if self.reply_settings_open {
                     self.reply_settings(ui);
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(accounts) = &mut self.accounts && accounts.open {
+                    accounts.show(ui, p, self.state.is_active());
+                    if self.state.base_opts.account.as_deref() != Some(accounts.selected()) {
+                        let id = accounts.selected().to_owned();
+                        self.state.base_opts.account = Some(id.clone());
+                        self.dispatch(BarAction::SelectAccount(id));
+                    }
                 }
 
                 let (line, _) =
@@ -2004,14 +2063,21 @@ fn load_wordmark(theme: BarTheme) -> Result<egui::ColorImage> {
 
 pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     #[cfg(target_os = "linux")]
-    let opts = {
+    let (opts, accounts) = {
         let mut opts = opts;
+        let accounts = if opts.offline_preview {
+            None
+        } else {
+            let panel = accounts::Panel::load(opts.account.as_deref())?;
+            opts.account = Some(panel.selected().to_owned());
+            Some(panel)
+        };
         if opts.native_x11() {
             opts.replies = Some(
                 tokio::sync::watch::channel(crate::x11_overlay::replies::Preferences::load()).0,
             );
         }
-        opts
+        (opts, accounts)
     };
     let icon = eframe::icon_data::from_png_bytes(brand::ICON)?;
     let wordmark = load_wordmark(opts.bar_theme)?;
@@ -2057,7 +2123,13 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             );
             Ok(Box::new(BarApp::new(
-                opts, wordmark, action_tx, event_rx, repaint,
+                opts,
+                #[cfg(target_os = "linux")]
+                accounts,
+                wordmark,
+                action_tx,
+                event_rx,
+                repaint,
             )))
         }),
     );

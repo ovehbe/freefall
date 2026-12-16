@@ -42,8 +42,9 @@ xcap = "0.10"
 rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+flate2 = "1"
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "pipewire", "remote_desktop", "screencast"] }
-eframe = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["wayland", "x11", "clipboard"] }
 pipewire = "0.10"
 reis = { version = "0.7", features = ["tokio"] }
 wayland-client = "0.31"

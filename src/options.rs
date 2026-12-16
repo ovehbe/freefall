@@ -213,6 +213,10 @@ pub struct Options {
     /// Check local tools, display session, and account access without starting a session.
     #[arg(long, visible_alias = "doctor")]
     pub probe: bool,
+    /// Linux account name or ID for this run. Use "system" for the original login.
+    #[cfg(target_os = "linux")]
+    #[arg(long, value_name = "NAME")]
+    pub account: Option<String>,
     /// Sign in with Codex and verify credentials without starting a session.
     #[arg(long, conflicts_with_all = ["probe", "demo", "bar", "install_gnome_extension"])]
     pub login: bool,

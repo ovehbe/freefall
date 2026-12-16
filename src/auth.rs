@@ -174,7 +174,11 @@ fn auth_json_path(codex_home: Option<&Path>, home: Option<&Path>) -> Option<Path
         })
 }
 
-fn parse_auth_json(contents: &str, path: &Path, source: AuthSource) -> Result<Credentials> {
+pub(crate) fn parse_auth_json(
+    contents: &str,
+    path: &Path,
+    source: AuthSource,
+) -> Result<Credentials> {
     let AuthFile { tokens } = serde_json::from_str(contents).with_context(|| {
         format!(
             "Missing or invalid ChatGPT login in Codex auth.json ({})",
@@ -201,6 +205,15 @@ fn parse_auth_json(contents: &str, path: &Path, source: AuthSource) -> Result<Cr
 /// 3. `codex app-server --stdio` JSON-RPC (`initialize` -> `account/read`) fallback
 pub async fn resolve() -> Result<Credentials> {
     resolve_with(&ResolveEnv::from_process()).await
+}
+
+/// Only the system selection may use environment and app-server credentials.
+pub(crate) async fn resolve_for(_opts: &crate::options::Options) -> Result<Credentials> {
+    #[cfg(target_os = "linux")]
+    if let Some(creds) = crate::accounts::selected_credentials(_opts.account.as_deref())? {
+        return Ok(creds);
+    }
+    resolve().await
 }
 
 async fn resolve_with(env: &ResolveEnv) -> Result<Credentials> {
