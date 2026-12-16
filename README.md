@@ -22,7 +22,7 @@
 
 ## Freefall X11 build
 
-On native Linux X11, use **Display** in the bar to share the primary screen, one connector, or the entire desktop. **Save default** remembers the choice. Run `bash test-displays.sh` on an amd64 X11 desktop to build and test locally before installing. See [X11.md](X11.md) for the visual checks, local Debian package, and rollback. The upstream downloads above contain the original release.
+On native Linux X11, use **Display** in the bar to share the primary screen, one connector, or the entire desktop. **Save default** remembers the display, Mic, Wake and Overlay for the next time you open the bar. Run `bash test-displays.sh` on an amd64 X11 desktop to build and test locally before installing. See [X11.md](X11.md) for the visual checks, local Debian package, and rollback. The upstream downloads above contain the original release.
 
 ## Supported environments
 
@@ -73,7 +73,8 @@ freefall.exe --mode windows --bar
 ```
 
 - **Accounts** on Linux lets you keep separate Codex logins. Choose **Add account**, enter a name, and paste the copied sign-in command into a terminal. The button shows the selected name. [Manage accounts and choose your Codex CLI](X11.md#linux-accounts).
-- **Replies** on native X11 controls a floating, wrapped caption. Drag the Freefall logo to pin it, click it to fold the text, or hover to read it again. Right-click the title bar for **Keep on top** when your window manager supports it.
+- **Replies** on native X11 controls a floating, wrapped caption. Drag the Freefall logo to pin it, click it to fold the text, or hover to read it again. **Keep on top** starts off each time. Right-click the title bar to turn it on if your window manager supports it.
+- **Save default** on X11 saves the current display, **Mic**, **Wake** and **Overlay** while disconnected. If you save **Wake** on, the bar starts listening locally each time it opens. **Mic** applies to the next connection.
 - **Test overlay** works offline before connecting. On X11 it labels each selected display and previews the caption. `--mode linux --list-displays` lists connector names, pixel sizes and positions. `--display all`, `--display primary` or `--display DisplayPort-0` overrides a saved target for this launch.
 - **Connect** starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
 - **Wake** toggles offline hands-free voice triggering on or off (off by default): say **“hey freefall”** to start a voice session and **“stop freefall”** to immediately stop it locally, release held input, and clear the overlay.
