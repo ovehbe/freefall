@@ -150,6 +150,64 @@ try:
     click(593,26)
     assert proc.wait(timeout=8) == 0
     assert (config / 'session.json').read_text() == '{}'
+
+    # A normal bar in the same isolated home exercises real clipboard transfer.
+    # Only the local fixture may handle login. No Connect, audio or live account.
+    import shlex
+    assert not (config / 'accounts.json').exists()
+    local = Path(os.environ['HOME'])
+    fixture = local / 'codex'
+    fixture.write_text("""#!/bin/sh
+set -eu
+test "$PWD" = "$CODEX_HOME"
+test "$3" = login
+umask 077
+echo '{"tokens":{"access_token":"test-token","account_id":"test-id"}}' > auth.json
+""")
+    fixture.chmod(0o700)
+    proc = subprocess.Popen(args + ['--bar', '--no-wake-word', '--bar-theme', 'dark'])
+    bar = wait_for(lambda: window('freefall'), 'Missing profile bar')
+    bar.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+    d.sync()
+    time.sleep(.5)
+
+    def connect_color():
+        return bar.get_image(495,18,1,1,X.ZPixmap,0xffffffff).data[:3]
+
+    enabled = connect_color()
+    click(360,26)  # Accounts
+    wait_for(lambda: bar.get_geometry().height >= 300, 'Missing Accounts')
+    click(235,246)  # Profile CLI
+    click(147,195)  # System PATH (the fixture below)
+    settings = config / 'accounts.json'
+    wait_for(settings.exists, 'CLI choice was not saved')
+    click(537,173)  # Add account
+    time.sleep(.2)
+    for sym in [XK.XK_w, XK.XK_o, XK.XK_r, XK.XK_k, XK.XK_Return]:
+        for ev in (X.KeyPress, X.KeyRelease):
+            xtest.fake_input(d,ev,detail=d.keysym_to_keycode(sym))
+            d.sync()
+            time.sleep(.04)
+    wait_for(lambda: connect_color() != enabled, 'Unsigned profile could connect')
+    prefs = json.loads(settings.read_text())
+    assert prefs['cli'] == 'System'
+    assert prefs['profiles'] == [{'id':prefs['selected'], 'name':'work'}]
+    click(510,234)  # Copy command
+    selection = d.intern_atom('CLIPBOARD')
+    text = d.intern_atom('UTF8_STRING')
+    prop = d.intern_atom('FREEFALL_TEST_COMMAND')
+    wait_for(lambda: d.get_selection_owner(selection), 'Copy did not reach X11')
+    root.convert_selection(selection, text, prop, X.CurrentTime)
+    d.sync()
+    command = wait_for(lambda: root.get_full_property(prop, text), 'No clipboard text').value.decode()
+    assert shlex.split(command) == [args[0], '--login', '--account', prefs['selected']]
+    subprocess.run(shlex.split(command), env={**os.environ, 'PATH':str(local)}, check=True, timeout=5)
+    wait_for(lambda: connect_color() == enabled, 'The bar missed the completed login')
+    assert not (local / '.codex').exists()
+    assert 'test-token' not in settings.read_text()
+    click(593,26)
+    assert proc.wait(timeout=8) == 0
+    print('Private account sign-in passed. Profile creation, clipboard, isolated CLI and automatic detection.')
 finally:
     if proc.poll() is None:
         proc.kill()
