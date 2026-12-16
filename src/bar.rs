@@ -1028,7 +1028,7 @@ impl BarApp {
             #[cfg(target_os = "linux")]
             keep_above: (opts.native_x11()
                 && crate::backend::x11::supports_above().unwrap_or(false))
-            .then_some(true),
+            .then_some(false),
             palette: Palette::for_theme(opts.bar_theme),
             state: BarState::new(opts),
             wordmark,
@@ -1097,16 +1097,23 @@ impl BarApp {
                 idle && layout.is_ok(),
                 ButtonSpec::CHIP,
             );
-            if save
-                .on_hover_text("Remember this display selection for future launches")
-                .clicked()
-            {
-                let (text, tone) = match choice.save() {
-                    Ok(()) => (format!("Saved display preference: {choice}"), Tone::Info),
-                    Err(e) => (
-                        format!("Could not save display preference: {e:#}"),
-                        Tone::Error,
-                    ),
+            let offline = self.state.base_opts.offline_preview;
+            let hint = if offline {
+                "Remember this display selection. Preview mode leaves the saved controls unchanged."
+            } else {
+                "Save the display, Mic, Wake and Overlay. With Wake enabled, the bar listens locally each time it opens."
+            };
+            if save.on_hover_text(hint).clicked() {
+                let controls = (!offline).then_some(crate::options::BarDefaults {
+                    mic: self.state.mic,
+                    wake: self.state.wake_word,
+                    overlay: self.state.overlay,
+                });
+                let (text, tone) = match choice.save_default(controls) {
+                    Ok(()) if offline => (format!("Saved display: {choice}"), Tone::Info),
+                    Ok(()) if self.state.wake_word => ("Defaults saved. Wake will listen locally on launch.".into(), Tone::Info),
+                    Ok(()) => ("Saved display, Mic, Wake and Overlay".into(), Tone::Info),
+                    Err(e) => (format!("Could not save defaults: {e:#}"), Tone::Error),
                 };
                 saved = Some(SessionEvent::Status { text, tone });
             }
@@ -1136,7 +1143,7 @@ impl BarApp {
         if let Some(above) = &mut self.keep_above
             && ui
                 .checkbox(above, "Keep on top")
-                .on_hover_text("Keep the control bar above other windows")
+                .on_hover_text("Keep the control bar above other windows until you close it")
                 .changed()
         {
             ui.ctx()
@@ -1694,11 +1701,6 @@ impl eframe::App for BarApp {
             a.poll(&ctx);
             a.ready()
         }) && can_connect;
-        #[cfg(target_os = "linux")]
-        if self.keep_above == Some(true) && ctx.cumulative_frame_nr() == 1 {
-            // Some WMs ignore requests made before a client has been mapped.
-            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-        }
 
         let now = Instant::now();
         if ctx.input(|i| i.key_pressed(Key::Escape))
@@ -2062,6 +2064,7 @@ fn load_wordmark(theme: BarTheme) -> Result<egui::ColorImage> {
 }
 
 pub fn run(opts: Options, runtime: Handle) -> Result<()> {
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
     #[cfg(target_os = "linux")]
     let (opts, accounts) = {
         let mut opts = opts;
@@ -2073,6 +2076,15 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
             Some(panel)
         };
         if opts.native_x11() {
+            if let Some(dir) = crate::options::default_config_dir()
+                && let Err(e) = opts.load_bar_defaults(&dir)
+            {
+                // Keep the bar usable so Save default can repair a damaged file.
+                let _ = event_tx.send(BarEvent::Session(SessionEvent::Status {
+                    text: format!("Could not load bar defaults. Save again to replace them. {e:#}"),
+                    tone: Tone::Warning,
+                }));
+            }
             opts.replies = Some(
                 tokio::sync::watch::channel(crate::x11_overlay::replies::Preferences::load()).0,
             );
@@ -2083,7 +2095,6 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     let wordmark = load_wordmark(opts.bar_theme)?;
     let trace = Trace::open(opts.trace.as_deref())?;
     let (action_tx, action_rx) = mpsc::unbounded_channel();
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
     let repaint: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
 
     let driver = spawn_driver(
@@ -2106,7 +2117,11 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
             .with_max_inner_size(initial_size)
             .with_decorations(false)
             .with_resizable(false)
-            .with_always_on_top(),
+            .with_window_level(if opts.native_x11() {
+                egui::WindowLevel::Normal
+            } else {
+                egui::WindowLevel::AlwaysOnTop
+            }),
         ..Default::default()
     };
 

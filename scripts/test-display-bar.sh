@@ -6,6 +6,7 @@ temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
 env -i PATH=/usr/bin:/bin HOME="$temp" XDG_CONFIG_HOME="$temp/config" XDG_RUNTIME_DIR="$temp" \
     XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=test WINIT_X11_SCALE_FACTOR=1 \
+    PULSE_SERVER="unix:$temp/no-pulse" FREEFALL_WAKE_MODEL_DIR="$temp/no-model" \
     xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp' /usr/bin/python3 -I - "$app" <<'PY'
 import json, os, subprocess, sys, time
 from pathlib import Path
@@ -60,10 +61,20 @@ d.sync()
 def level_request(action):
     while d.pending_events():
         ev = d.next_event()
-        if ev.type == X.ClientMessage and ev.client_type == state:
+        if ev.type == X.ClientMessage and ev.client_type == state and ev.window.id == bar.id:
             if tuple(ev.data[1][:2]) == (action, above):
                 return True
     return False
+
+def assert_unpinned():
+    prop = bar.get_full_property(state, Xatom.ATOM)
+    assert not prop or above not in prop.value, 'Bar opened pinned'
+    assert not level_request(1), 'Bar requested Keep on top at startup'
+
+def toggle_pin():
+    click(255,25,3)
+    click(279,42)
+    click(255,25)  # Dismiss the menu if still open.
 
 def reply_width():
     card = window('Freefall reply')
@@ -73,6 +84,9 @@ def reply_width():
 
 ink = lambda: window('Freefall X11 overlay')
 handle = lambda: window('Freefall reply handle')
+controls = config / 'bar.json'
+original = {'mic': True, 'wake': True, 'overlay': False}
+controls.write_text(json.dumps(original))
 proc = subprocess.Popen(args + ['--bar', '--display', 'all', '--no-wake-word', '--offline-preview'])
 try:
     bar = wait_for(lambda: window('freefall'), 'Missing native control bar')
@@ -80,6 +94,7 @@ try:
     bar.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
     d.sync()
     time.sleep(.5)
+    assert_unpinned()
     click(380,58)  # Save default; the explicit target overrides the missing output.
     wait_for(lambda: (config / 'display').read_text().strip() == 'all', 'Preference was not saved')
     click(465,130)
@@ -121,9 +136,9 @@ try:
     wait_for(handle, 'Could not restore reply')
     click(435,26)
     wait_for(lambda: bar.get_geometry().height < 220, 'Replies drawer did not close')
-    assert level_request(1), 'No initial Keep on top request'
-    click(255,25,3)
-    click(279,42)
+    toggle_pin()
+    wait_for(lambda: level_request(1), 'Keep on top menu did not send EWMH add')
+    toggle_pin()
     wait_for(lambda: level_request(0), 'Keep on top menu did not send EWMH remove')
     click(560,130)
     wait_for(lambda: not ink() and not handle() and not window('Freefall reply'), 'Clear overlay failed')
@@ -150,6 +165,8 @@ try:
     click(593,26)
     assert proc.wait(timeout=8) == 0
     assert (config / 'session.json').read_text() == '{}'
+    assert json.loads(controls.read_text()) == original, 'Preview changed live defaults'
+    controls.unlink()
 
     # A normal bar in the same isolated home exercises real clipboard transfer.
     # Only the local fixture may handle login. No Connect, audio or live account.
@@ -165,11 +182,45 @@ umask 077
 echo '{"tokens":{"access_token":"test-token","account_id":"test-id"}}' > auth.json
 """)
     fixture.chmod(0o700)
-    proc = subprocess.Popen(args + ['--bar', '--no-wake-word', '--bar-theme', 'dark'])
-    bar = wait_for(lambda: window('freefall'), 'Missing profile bar')
-    bar.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
-    d.sync()
-    time.sleep(.5)
+    def open_bar():
+        global proc, bar
+        proc = subprocess.Popen(args + ['--bar', '--no-wake-word', '--bar-theme', 'dark'])
+        bar = wait_for(lambda: window('freefall'), 'Missing profile bar')
+        bar.set_input_focus(X.RevertToPointerRoot, X.CurrentTime)
+        d.sync()
+        time.sleep(.5)
+        assert_unpinned()
+
+    def chip_colors():
+        return [bar.get_image(x,125,1,1,X.ZPixmap,0xffffffff).data[:3] for x in (35, 165)]
+
+    open_bar()
+    initial = chip_colors()
+    click(39,130)  # Mic for the next connection
+    click(180,130)  # Overlay off
+    toggle_pin()
+    wait_for(lambda: level_request(1), 'Could not pin the live bar')
+    assert not controls.exists(), 'Controls were saved without Save default'
+    click(380,58)
+    wait_for(controls.exists, 'Missing saved controls')
+    assert json.loads(controls.read_text()) == {'mic': True, 'wake': False, 'overlay': False}
+    saved = chip_colors()
+    assert all(a != b for a,b in zip(initial, saved)), 'Chips did not change'
+    click(39,130)
+    click(180,130)
+    click(593,26)
+    assert proc.wait(timeout=8) == 0
+    open_bar()
+    assert chip_colors() == saved, 'Mic and Overlay did not survive a restart'
+    click(465,130)
+    assert not ink(), 'Overlay was not disabled'
+    click(39,130)
+    click(180,130)
+    click(380,58)
+    wait_for(lambda: json.loads(controls.read_text()) == {'mic': False, 'wake': False, 'overlay': True},
+             'Could not overwrite the defaults')
+    assert (config / 'session.json').read_text() == '{}'
+    print('Private X11 defaults passed. Save, restart, overwrite, preview isolation and pin reset.')
 
     def connect_color():
         return bar.get_image(495,18,1,1,X.ZPixmap,0xffffffff).data[:3]

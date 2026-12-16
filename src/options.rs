@@ -168,24 +168,45 @@ impl std::fmt::Display for DisplayTarget {
     }
 }
 
+/// X11 bar controls are separate from the display shared with the CLI.
+/// Older versions can still read the plain connector name.
+#[cfg(target_os = "linux")]
+#[derive(Deserialize, Serialize)]
+pub(crate) struct BarDefaults {
+    pub mic: bool,
+    pub wake: bool,
+    pub overlay: bool,
+}
+
 #[cfg(target_os = "linux")]
 impl DisplayTarget {
     fn preference() -> Option<PathBuf> {
         default_config_dir().map(|d| d.join("freefall/display"))
     }
 
-    pub(crate) fn save(&self) -> Result<()> {
+    pub(crate) fn save_default(&self, bar: Option<BarDefaults>) -> Result<()> {
         let path = Self::preference().context("Cannot find configuration directory")?;
-        self.write_to(&path)
+        self.write_to(&path, bar)
     }
 
-    fn write_to(&self, path: &Path) -> Result<()> {
+    fn write_to(&self, path: &Path, bar: Option<BarDefaults>) -> Result<()> {
         use std::io::Write;
         let parent = path.parent().context("Missing preference directory")?;
         std::fs::create_dir_all(parent)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         writeln!(file, "{self}")?;
-        file.persist(path)?;
+        // Stage both files before replacing either. The offline preview
+        // records just the display and leaves any live controls untouched.
+        if let Some(bar) = bar {
+            let controls = tempfile::NamedTempFile::new_in(parent)?;
+            serde_json::to_writer_pretty(&controls, &bar)?;
+            file.persist(path)?;
+            controls
+                .persist(path.with_file_name("bar.json"))
+                .context("Display saved, but Mic, Wake and Overlay could not be saved")?;
+        } else {
+            file.persist(path)?;
+        }
         Ok(())
     }
 
@@ -257,7 +278,7 @@ pub struct Options {
     /// sessions and a stop phrase (default: "stop freefall") to end them hands-free.
     #[arg(long, conflicts_with_all = ["no_wake_word", "audio_input"])]
     pub wake_word: bool,
-    /// Disable always-listening wake-word mode (overrides session.json).
+    /// Disable always-listening wake-word mode (overrides the bar default and session.json).
     #[arg(long, conflicts_with = "wake_word")]
     pub no_wake_word: bool,
     /// Spoken phrase(s) that start a session when wake-word mode is active (repeatable).
@@ -382,6 +403,28 @@ impl Options {
             }
         }
         Ok(false)
+    }
+
+    /// Called only for the native X11 bar, after session.json and before
+    /// either the UI or the session driver takes a copy of these options.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn load_bar_defaults(&mut self, config_dir: &Path) -> Result<()> {
+        if !self.bar || self.offline_preview {
+            return Ok(());
+        }
+        let path = config_dir.join("freefall/bar.json");
+        let bytes = match std::fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            result => result.with_context(|| format!("Reading {}", path.display()))?,
+        };
+        let defaults: BarDefaults = serde_json::from_slice(&bytes)
+            .with_context(|| format!("Parsing {}", path.display()))?;
+        self.mic |= defaults.mic && self.audio_input.is_none();
+        self.no_overlay |= !defaults.overlay;
+        // Preserve phrases and model settings. wake_word_enabled() still gives
+        // --wake-word, --no-wake-word and --audio-input precedence.
+        self.config_wake_word.enabled = defaults.wake;
+        Ok(())
     }
 
     pub(crate) fn has_local_actions(&self) -> bool {
@@ -787,13 +830,98 @@ mod tests {
         );
         for name in ["all", "DP-1", "primary"] {
             let target = name.parse::<DisplayTarget>()?;
-            target.write_to(&path)?;
+            target.write_to(&path, None)?;
             assert_eq!(DisplayTarget::read_from(&path)?, Some(target));
         }
         assert_eq!(std::fs::read(&session)?, b"{}");
         let mut opts = Options::parse_from(["freefall", "--display", "all"]);
         assert!(opts.prepare_display().is_err());
         assert!(Options::try_parse_from(["freefall", "--display", ""]).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bar_defaults_restore_wake_without_changing_session_settings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let display = dir.path().join("freefall/display");
+        let session = dir.path().join("session.json");
+        let json = r#"{"wake_word":{"enabled":false,"start_phrases":["hello world"]}}"#;
+        std::fs::write(&session, json)?;
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--bar",
+            "--session-config",
+            session.to_str().unwrap(),
+        ]);
+        opts.load_session_config()?;
+        opts.load_bar_defaults(dir.path())?;
+        assert!(!opts.wake_word_enabled() && !opts.mic && !opts.no_overlay);
+
+        DisplayTarget::All.write_to(
+            &display,
+            Some(BarDefaults {
+                mic: true,
+                wake: true,
+                overlay: false,
+            }),
+        )?;
+        opts.load_bar_defaults(dir.path())?;
+        assert_eq!(
+            DisplayTarget::read_from(&display)?,
+            Some(DisplayTarget::All)
+        );
+        assert!(opts.wake_config().enabled);
+        assert_eq!(opts.wake_config().primary_start_phrase(), "hello world");
+        let state = crate::bar::BarState::new(opts);
+        assert!(state.mic && state.wake_word && !state.overlay);
+        assert_eq!(std::fs::read_to_string(&session)?, json);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bar_defaults_respect_explicit_flags_and_skip_offline_or_headless_modes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let display = dir.path().join("freefall/display");
+        let load = |flags: &[&str]| -> Result<Options> {
+            let mut opts = Options::parse_from(["freefall", "--mode", "linux"].iter().chain(flags));
+            opts.load_bar_defaults(dir.path())?;
+            Ok(opts)
+        };
+        DisplayTarget::Primary.write_to(
+            &display,
+            Some(BarDefaults {
+                mic: true,
+                wake: true,
+                overlay: false,
+            }),
+        )?;
+        for flags in [&[][..], &["--bar", "--offline-preview", "--no-wake-word"]] {
+            let opts = load(flags)?;
+            assert!(!opts.mic && !opts.wake_word_enabled() && !opts.no_overlay);
+        }
+        let wav = load(&["--bar", "--audio-input", "test.wav"])?;
+        assert!(!wav.mic && !wav.wake_word_enabled());
+        let quiet = load(&["--bar", "--no-wake-word"])?;
+        assert!(quiet.mic && !quiet.wake_word_enabled() && quiet.no_overlay);
+
+        DisplayTarget::Primary.write_to(
+            &display,
+            Some(BarDefaults {
+                mic: false,
+                wake: false,
+                overlay: true,
+            }),
+        )?;
+        let forced = load(&["--bar", "--mic", "--wake-word", "--no-overlay"])?;
+        assert!(forced.mic && forced.wake_word_enabled() && forced.no_overlay);
+        let mut configured = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        configured.config_wake_word.enabled = true;
+        configured.load_bar_defaults(dir.path())?;
+        assert!(!configured.wake_word_enabled());
         Ok(())
     }
 
